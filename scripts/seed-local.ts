@@ -110,11 +110,26 @@ export async function seedLocal(rpcUrl = "http://127.0.0.1:8545") {
     "contracts/out/BoardExtension.sol/BoardExtension.json"
   );
 
-  const factory = await deployContract(
-    "contracts/out/ModulethFactory.sol/ModulethFactory.json",
+  const renderer = await deployContract(
+    "contracts/out/ModulethRenderer.sol/ModulethRenderer.json",
+    encodeAbiParameters(parseAbiParameters("address"), [registry])
+  );
+
+  const appImplementation = await deployContract(
+    "contracts/out/ModulethApp.sol/ModulethApp.json",
     encodeAbiParameters(parseAbiParameters("address, address, address"), [
       registry,
       CANONICAL_FILESTORE_ADDRESS,
+      renderer,
+    ])
+  );
+
+  const factory = await deployContract(
+    "contracts/out/ModulethFactory.sol/ModulethFactory.json",
+    encodeAbiParameters(parseAbiParameters("address, address, address, address"), [
+      registry,
+      CANONICAL_FILESTORE_ADDRESS,
+      appImplementation,
       account.address,
     ])
   );
@@ -296,7 +311,7 @@ export async function seedLocal(rpcUrl = "http://127.0.0.1:8545") {
     address: factory,
     abi: modulethFactoryAbi,
     functionName: "createApp",
-    args: [0n, "Moduleth Genesis App", [], [], salt],
+    args: [0n, "Moduleth Genesis App", [], [], salt, false],
   });
   await publicClient.waitForTransactionReceipt({ hash: spawnTx });
 

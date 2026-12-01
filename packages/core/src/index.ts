@@ -140,10 +140,14 @@ export async function bootKernel(): Promise<void> {
   chainPill.className = "mth-pill";
   chainPill.textContent = chainLabel(boot.chainId);
 
+  const isZeroOwner =
+    boot.owner.toLowerCase() === "0x0000000000000000000000000000000000000000";
   const trustPill = document.createElement("span");
   trustPill.className = `mth-pill ${boot.frozen ? "ok" : "warn"}`;
   trustPill.title = boot.frozen
-    ? "Contract is permanently frozen; modules and configs can never change."
+    ? isZeroOwner
+      ? "Contract is permanently frozen with zero owner (0x0); modules and configs can never change."
+      : "Contract is permanently frozen; modules and configs can never change."
     : `Upgradeable by owner ${boot.owner}`;
   trustPill.textContent = boot.frozen
     ? "Frozen · Immutable"

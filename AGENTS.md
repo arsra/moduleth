@@ -1,0 +1,49 @@
+# AGENTS.md — Moduleth Contributor & Agent Guide
+
+Read [ARCHITECTURE.md](./ARCHITECTURE.md) first for the protocol specification, contract design, and current Milestone tracker. Keep `ARCHITECTURE.md` updated whenever milestone scope or architectural invariants change.
+
+---
+
+## 1. Git, Branching & PR Workflow
+
+- **Never commit directly to `main`.** Always branch from `main` using descriptive prefixes:
+  - `feat/<slug>` — new modules, contract features, or gateway capabilities
+  - `fix/<slug>` — bug fixes or security hardening
+  - `docs/<slug>` / `chore/<slug>` — documentation, scripts, or tooling updates
+- **Conventional Commits:** Use concise, scoped subjects (e.g., `feat(contracts): ...`, `fix(core): ...`, `feat(modules): ...`).
+- **Pre-PR Verification Gate:** Every PR must pass all checks before opening or merging:
+  ```bash
+  pnpm build                          # Build ESM/Preact EthFS .js + .js.gz bundles & typecheck
+  pnpm test:contracts                 # Foundry unit test suite
+  pnpm size:contracts                 # Enforce EIP-170 (<24,576 B runtime) & EIP-3860 (<49,152 B initcode)
+  pnpm -r --filter './packages/*' test # Package unit tests + tsc --noEmit
+  pnpm verify:spine                   # Full E2E Anvil + EthFS + Subdomain/Path Gateway + CSP + ERC-8244 check
+  ```
+- **Review & Merge:** While the repo is local-only (no remote configured), leave feature branches ready for review or merge into `main` via `git merge --no-ff <branch>` once approved; once a GitHub remote is configured, open PRs via `gh pr create` targeting `main`.
+
+---
+
+## 2. Repository Map
+
+- `contracts/src/` — Solidity (`^0.8.26`, Cancun, Solady + canonical EthFS `IFileStore`):
+  - `ModuleRegistry.sol` — Append-only `official/*` and user `<namespace>/*` EthFS module versions + `validateComposition` capability graph validator.
+  - `ModulethApp.sol` — EIP-1167 cloned app instance (ERC-5219 `request()`, ERC-8244 `html()`, `rawAsset()`, owner controls, `freeze()`, `renounceAndFreeze()`).
+  - `ModulethRenderer.sol` — Stateless HTML, ES `<script type="importmap">`, ERC-8244 standalone loader, and on-chain `sha256` CSP renderer.
+  - `ModulethFactory.sol` — Template catalog, deterministic `CREATE2` EIP-1167 app spawner (`freezeOnCreate`, `predictAppAddress`), and Launchpad server.
+  - `extensions/` — Isolated `IModuleExtension` contracts (`BoardExtension.sol`); never use `delegatecall` for third-party modules.
+- `packages/ethfs-utils/` — SSTORE2 24,575-byte chunker, `CREATE2` pointer predictor, gzip uploader for canonical `FileStore` (`0xFe1411d6864592549AdE050215482e4385dFa0FB`), and typed contract ABIs (`abis.ts`).
+- `packages/core/` — Tiny (~5 KB gzipped) Host Kernel: UI slots (`tab`, `header`, `drawer`), capability service container, EIP-6963 wallet discovery, local WebCrypto guest session key, and zero-RPC EIP-712 wallet delegation.
+- `packages/modules/` — Official Preact/TS feature modules compiled to standalone ESM + `.gz` bundles for EthFS.
+- `packages/web-host/` — Companion HTTP gateway supporting per-app subdomain Same-Origin isolation (`<0xAddr>.<chainId>.<domain>`), path fallback (`/app/:chainId/:addr/`), immutable caching, and standalone ERC-8244 `.html` export.
+- `scripts/` — `seed-local.ts` (Anvil deployment + EthFS seeding), `dev-spine.ts`, and `verify-spine.ts`.
+
+---
+
+## 3. Hard Invariants & Gotchas
+
+1. **Build Before Seeding or E2E Tests:** `scripts/seed-local.ts` reads compiled `.js.gz` bundles from `packages/core/dist/` and `packages/modules/dist/` (and Foundry JSON artifacts from `contracts/out/`). Always run `pnpm build` and `forge build --root contracts` after modifying TS or Solidity before running `pnpm seed:local`, `pnpm dev:spine`, or `pnpm verify:spine`.
+2. **Contract Size Discipline (EIP-170 / EIP-3860):** `forge test` does **not** fail when a contract exceeds 24,576 bytes—always run `pnpm size:contracts`. Keep HTML/string rendering inside `ModulethRenderer.sol` rather than `ModulethApp.sol`, and pass contract addresses into constructors rather than embedding `new LargeContract()` initcode inside `ModulethFactory.sol`.
+3. **Binary-Safe ERC-5219 Decoding:** `IERC5219.request()` declares `string memory body` per standard, but carries raw binary `gzip` (`0x1f8b08...`) and `.wasm` bytes. Off-chain readers (`packages/web-host`) **must** ABI-decode `body` as `bytes` (`Hex`), never UTF-8 `string`, or binary bytes will be corrupted with `U+FFFD`.
+4. **Standalone `rawAsset(string)` Selector Guard:** `ModulethRenderer.STANDALONE_LOADER_JS` calls `ModulethApp.rawAsset(string)` using selector `0xf494a84a`. Never alter `rawAsset(string)`'s signature without updating `STANDALONE_LOADER_JS` and the selector assertion in `contracts/test/Moduleth.t.sol`.
+5. **Capability-Derived CSP:** `ModulethRenderer` locks gateway `script-src` to exact on-chain `sha256-...` hashes (no `'unsafe-inline'`) and restricts `connect-src` to `'self'` unless an active module provides/requires `transport` (`wss:`/`https:`), `rpc`, or `network`. Any new module that makes external network calls or loads WASM (`wasm` / `crdt` or `application/wasm` asset) **must** declare the corresponding capability in `ModuleRegistry` or browser CSP will block it.
+6. **Keep `abis.ts` Synchronized:** Whenever external Solidity signatures change on `ModuleRegistry`, `ModulethApp`, or `ModulethFactory`, update `packages/ethfs-utils/src/abis.ts` in the same commit.

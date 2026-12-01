@@ -8,13 +8,14 @@ import {DynamicBufferLib} from "solady/utils/DynamicBufferLib.sol";
 import {SSTORE2} from "solady/utils/SSTORE2.sol";
 import {IFileStore} from "ethfs/IFileStore.sol";
 import {IERC5219, KeyValue} from "./interfaces/IERC5219.sol";
+import {IERC8244} from "./interfaces/IERC8244.sol";
 import {ModuleRegistry} from "./ModuleRegistry.sol";
 import {ModulethApp} from "./ModulethApp.sol";
 import {AssetRef, ModuleConfigInput, ModuleRef} from "./types/ModuleTypes.sol";
 import {JsonEscape} from "./utils/JsonEscape.sol";
 
-/// @title ModulethFactory — Open template catalog, CREATE2 EIP-1167 app spawner, and ERC-5219 Launchpad server
-contract ModulethFactory is Ownable, IERC5219 {
+/// @title ModulethFactory — Open template catalog, CREATE2 EIP-1167 app spawner, and ERC-5219/8244 Launchpad server
+contract ModulethFactory is Ownable, IERC5219, IERC8244 {
     using DynamicBufferLib for DynamicBufferLib.DynamicBuffer;
 
     struct TemplateInput {
@@ -43,6 +44,7 @@ contract ModulethFactory is Ownable, IERC5219 {
         uint256 templateId;
         string initialTitle;
         uint64 createdAt;
+        bool frozenAtCreation;
     }
 
     address public immutable registry;
@@ -69,17 +71,23 @@ contract ModulethFactory is Ownable, IERC5219 {
         address indexed app,
         address indexed owner,
         uint256 indexed templateId,
-        string title
+        string title,
+        bool frozenAtCreation
     );
     event LaunchpadAssetsUpdated(string indexEthfsFile, uint256 assetCount);
 
     error TemplateNotFound(uint256 templateId);
     error EthFSFileMissing(string filename);
 
-    constructor(address _registry, address _fileStore, address _initialOwner) {
+    constructor(
+        address _registry,
+        address _fileStore,
+        address _appImplementation,
+        address _initialOwner
+    ) {
         registry = _registry;
         fileStore = _fileStore;
-        appImplementation = address(new ModulethApp(_registry, _fileStore));
+        appImplementation = _appImplementation;
         _initializeOwner(_initialOwner);
     }
 
@@ -145,32 +153,24 @@ contract ModulethFactory is Ownable, IERC5219 {
         string calldata title,
         ModuleRef[] calldata extraModules,
         ModuleConfigInput[] calldata configOverrides,
-        bytes32 salt
+        bytes32 salt,
+        bool freezeOnCreate
     ) external returns (address app) {
         TemplateRecord memory tpl = getTemplate(templateId);
-
         ModuleRef[] memory mergedModules = _mergeModules(tpl.baseModules, extraModules);
         ModuleConfigInput[] memory mergedConfigs = _mergeConfigs(
             tpl.defaultConfigs,
             configOverrides
         );
-
-        bytes32 effectiveSalt = keccak256(abi.encode(msg.sender, salt));
-        app = LibClone.cloneDeterministic(appImplementation, effectiveSalt);
-        ModulethApp(app).initialize(msg.sender, title, mergedModules, mergedConfigs);
-
-        _allApps.push(
-            AppInfo({
-                app: app,
-                creator: msg.sender,
-                templateId: templateId,
-                initialTitle: title,
-                createdAt: uint64(block.timestamp)
-            })
-        );
-        _appsByCreator[msg.sender].push(app);
-
-        emit AppCreated(app, msg.sender, templateId, title);
+        return
+            _deployAndRecordApp(
+                templateId,
+                title,
+                mergedModules,
+                mergedConfigs,
+                salt,
+                freezeOnCreate
+            );
     }
 
     /// @notice Spawns an EIP-1167 ModulethApp clone directly from an explicit module set without a template
@@ -178,24 +178,45 @@ contract ModulethFactory is Ownable, IERC5219 {
         string calldata title,
         ModuleRef[] calldata modules,
         ModuleConfigInput[] calldata configs,
-        bytes32 salt
+        bytes32 salt,
+        bool freezeOnCreate
     ) external returns (address app) {
+        return
+            _deployAndRecordApp(
+                type(uint256).max,
+                title,
+                modules,
+                configs,
+                salt,
+                freezeOnCreate
+            );
+    }
+
+    function _deployAndRecordApp(
+        uint256 templateId,
+        string calldata title,
+        ModuleRef[] memory modules,
+        ModuleConfigInput[] memory configs,
+        bytes32 salt,
+        bool freezeOnCreate
+    ) internal returns (address app) {
         bytes32 effectiveSalt = keccak256(abi.encode(msg.sender, salt));
         app = LibClone.cloneDeterministic(appImplementation, effectiveSalt);
-        ModulethApp(app).initialize(msg.sender, title, modules, configs);
+        ModulethApp(app).initialize(msg.sender, title, modules, configs, freezeOnCreate);
 
         _allApps.push(
             AppInfo({
                 app: app,
                 creator: msg.sender,
-                templateId: type(uint256).max,
+                templateId: templateId,
                 initialTitle: title,
-                createdAt: uint64(block.timestamp)
+                createdAt: uint64(block.timestamp),
+                frozenAtCreation: freezeOnCreate
             })
         );
         _appsByCreator[msg.sender].push(app);
 
-        emit AppCreated(app, msg.sender, type(uint256).max, title);
+        emit AppCreated(app, msg.sender, templateId, title, freezeOnCreate);
     }
 
     function totalApps() external view returns (uint256) {
@@ -302,6 +323,13 @@ contract ModulethFactory is Ownable, IERC5219 {
         headers = new KeyValue[](1);
         headers[0] = KeyValue("Content-Type", "text/plain; charset=utf-8");
         return (404, "Not Found", headers);
+    }
+
+    function html() external view override returns (string memory) {
+        if (bytes(launchpadIndexEthfs).length > 0 && !launchpadIndexGzipped) {
+            return IFileStore(fileStore).getFile(launchpadIndexEthfs).read();
+        }
+        return _renderFallbackLaunchpadHtml();
     }
 
     function _renderFallbackLaunchpadHtml() internal view returns (string memory) {

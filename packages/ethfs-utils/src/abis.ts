@@ -36,6 +36,16 @@ export const erc5219Abi = [
   },
 ] as const;
 
+export const erc8244Abi = [
+  {
+    type: "function",
+    name: "html",
+    stateMutability: "view",
+    inputs: [],
+    outputs: [{ name: "", type: "string" }],
+  },
+] as const;
+
 export const moduleRegistryAbi = [
   {
     type: "function",
@@ -126,6 +136,7 @@ export const moduleRegistryAbi = [
 
 export const modulethFactoryAbi = [
   ...erc5219Abi,
+  ...erc8244Abi,
   {
     type: "function",
     name: "createTemplate",
@@ -195,6 +206,35 @@ export const modulethFactoryAbi = [
         ],
       },
       { name: "salt", type: "bytes32" },
+      { name: "freezeOnCreate", type: "bool" },
+    ],
+    outputs: [{ name: "app", type: "address" }],
+  },
+  {
+    type: "function",
+    name: "createCustomApp",
+    stateMutability: "nonpayable",
+    inputs: [
+      { name: "title", type: "string" },
+      {
+        name: "modules",
+        type: "tuple[]",
+        components: [
+          { name: "moduleId", type: "bytes32" },
+          { name: "version", type: "uint32" },
+        ],
+      },
+      {
+        name: "configs",
+        type: "tuple[]",
+        components: [
+          { name: "moduleId", type: "bytes32" },
+          { name: "configJson", type: "string" },
+          { name: "extensionData", type: "bytes" },
+        ],
+      },
+      { name: "salt", type: "bytes32" },
+      { name: "freezeOnCreate", type: "bool" },
     ],
     outputs: [{ name: "app", type: "address" }],
   },
@@ -223,6 +263,7 @@ export const modulethFactoryAbi = [
           { name: "templateId", type: "uint256" },
           { name: "initialTitle", type: "string" },
           { name: "createdAt", type: "uint64" },
+          { name: "frozenAtCreation", type: "bool" },
         ],
       },
     ],
@@ -272,6 +313,14 @@ export const modulethFactoryAbi = [
 
 export const modulethAppAbi = [
   ...erc5219Abi,
+  ...erc8244Abi,
+  {
+    type: "function",
+    name: "rawAsset",
+    stateMutability: "view",
+    inputs: [{ name: "routePath", type: "string" }],
+    outputs: [{ name: "", type: "bytes" }],
+  },
   {
     type: "function",
     name: "owner",
@@ -348,6 +397,13 @@ export const modulethAppAbi = [
   {
     type: "function",
     name: "freeze",
+    stateMutability: "nonpayable",
+    inputs: [],
+    outputs: [],
+  },
+  {
+    type: "function",
+    name: "renounceAndFreeze",
     stateMutability: "nonpayable",
     inputs: [],
     outputs: [],

@@ -21,6 +21,7 @@ import {
 } from "../src/types/ModuleTypes.sol";
 import {ModuleRegistry} from "../src/ModuleRegistry.sol";
 import {ModulethApp} from "../src/ModulethApp.sol";
+import {ModulethRenderer} from "../src/ModulethRenderer.sol";
 import {ModulethFactory} from "../src/ModulethFactory.sol";
 import {BoardExtension} from "../src/extensions/BoardExtension.sol";
 
@@ -63,7 +64,18 @@ contract ModulethTest is Test {
         fileStore = new FileStore(SAFE_SINGLETON_FACTORY);
 
         registry = new ModuleRegistry(address(fileStore), admin);
-        factory = new ModulethFactory(address(registry), address(fileStore), admin);
+        ModulethRenderer renderer = new ModulethRenderer(address(registry));
+        ModulethApp appImpl = new ModulethApp(
+            address(registry),
+            address(fileStore),
+            address(renderer)
+        );
+        factory = new ModulethFactory(
+            address(registry),
+            address(fileStore),
+            address(appImpl),
+            admin
+        );
         boardExt = new BoardExtension();
 
         // Seed EthFS files (including simulated gzip binary payload)
@@ -178,7 +190,8 @@ contract ModulethTest is Test {
             "Alice </script><script>alert(1)</script> Room",
             extras,
             overrides,
-            salt
+            salt,
+            false
         );
         assertEq(appAddr, predicted);
 
@@ -193,7 +206,14 @@ contract ModulethTest is Test {
             new KeyValue[](0)
         );
         assertEq(code, 200);
+        assertEq(headers.length, 2);
         assertEq(headers[0].value, "text/html; charset=utf-8");
+        assertEq(headers[1].key, "Content-Security-Policy");
+        // App includes trystero (CAP_TRANSPORT), so connect-src permits wss:, and frame-ancestors 'none' is set
+        assertTrue(LibString.contains(headers[1].value, "connect-src 'self' wss:"));
+        assertTrue(LibString.contains(headers[1].value, "frame-ancestors 'none'"));
+        assertFalse(LibString.contains(headers[1].value, "'unsafe-inline'\""));
+        assertFalse(LibString.contains(headers[1].value, "'wasm-unsafe-eval'"));
 
         // XSS string must be escaped both in <title> and inside #moduleth-boot JSON
         assertFalse(LibString.contains(html, "</script><script>alert(1)"));
@@ -273,7 +293,14 @@ contract ModulethTest is Test {
         extras[0] = ModuleRef(badModId, 1);
 
         vm.prank(alice);
-        address appAddr = factory.createApp(0, "Upgradeable Space", extras, new ModuleConfigInput[](0), bytes32(uint256(7)));
+        address appAddr = factory.createApp(
+            0,
+            "Upgradeable Space",
+            extras,
+            new ModuleConfigInput[](0),
+            bytes32(uint256(7)),
+            false
+        );
         ModulethApp app = ModulethApp(appAddr);
         assertTrue(badExt.installed());
 
@@ -305,6 +332,109 @@ contract ModulethTest is Test {
         (, string memory frozenHtml, ) = app.request(new string[](0), new KeyValue[](0));
         assertTrue(LibString.contains(frozenHtml, "\"frozen\":true"));
         assertFalse(LibString.contains(frozenHtml, "\"adminEntry\""));
+    }
+
+    function testBornFrozenRenounceAndCapabilityDerivedCspAndErc8244Html() public {
+        // Guard: standalone inline loader hardcodes rawAsset(string) selector 0xf494a84a
+        assertEq(ModulethApp.rawAsset.selector, bytes4(0xf494a84a));
+
+        // 1. Spawn a custom local-only app (core + board, NO transport/rpc/wasm) born frozen in creation tx
+        ModuleRef[] memory localMods = new ModuleRef[](2);
+        localMods[0] = ModuleRef(coreId, 1);
+        localMods[1] = ModuleRef(boardId, 1);
+
+        vm.prank(alice);
+        address bornFrozenAddr = factory.createCustomApp(
+            "Immutable Vault UI",
+            localMods,
+            new ModuleConfigInput[](0),
+            bytes32(uint256(99)),
+            true
+        );
+
+        ModulethApp frozenApp = ModulethApp(bornFrozenAddr);
+        assertTrue(frozenApp.frozen());
+        assertEq(frozenApp.owner(), alice);
+        assertTrue(factory.getApps(0, 10)[0].frozenAtCreation);
+
+        vm.prank(alice);
+        vm.expectRevert(ModulethApp.AppIsFrozen.selector);
+        frozenApp.setTitle("Immutable Forever");
+
+        // Verify strict capability-derived CSP: connect-src 'self' only, no wss:, no wasm-unsafe-eval
+        (, string memory localHtml, KeyValue[] memory localHeaders) = frozenApp.request(
+            new string[](0),
+            new KeyValue[](0)
+        );
+        assertTrue(LibString.contains(localHeaders[1].value, "connect-src 'self'; script-src 'self' 'sha256-"));
+        assertFalse(LibString.contains(localHeaders[1].value, "wss:"));
+        assertFalse(LibString.contains(localHeaders[1].value, "wasm-unsafe-eval"));
+        assertFalse(LibString.contains(localHtml, "\"adminEntry\""));
+
+        // Verify ERC-8244 standalone html() + rawAsset()
+        string memory standalone = frozenApp.html();
+        assertTrue(LibString.contains(standalone, "id=\"moduleth-boot\""));
+        assertTrue(LibString.contains(standalone, "id=\"moduleth-bundle-map\""));
+        assertTrue(LibString.contains(standalone, "script-src blob:; connect-src 'none'"));
+        // Deduplicated vendor/preact@10.js asset appears once in standalone bundle map
+        assertEq(_countOccurrences(standalone, "\"path\":\"vendor/preact@10.js\""), 1);
+
+        bytes memory rawCore = frozenApp.rawAsset("modules/official/core@1.js");
+        assertEq(rawCore, abi.encodePacked(hex"1f8b08", "core-kernel-v1"));
+
+        vm.expectRevert(
+            abi.encodeWithSelector(ModulethApp.AssetNotFound.selector, "modules/official/admin@1.js")
+        );
+        frozenApp.rawAsset("modules/official/admin@1.js"); // Frozen app does not expose implicit admin asset
+
+        // 2. Verify WASM capability unlocks 'wasm-unsafe-eval' and renounceAndFreeze() zeroes owner
+        fileStore.createFile("alice/zk@1.wasm.gz", string(abi.encodePacked(hex"1f8b08", "wasm-bytes")));
+        fileStore.createFile("alice/zk@1.js", "export default {};");
+
+        AssetRef[] memory wasmAssets = new AssetRef[](2);
+        wasmAssets[0] = AssetRef("modules/alice/zk@1.wasm", "alice/zk@1.wasm.gz", "application/wasm", true);
+        wasmAssets[1] = AssetRef("modules/alice/zk@1.js", "alice/zk@1.js", "application/javascript", false);
+        ImportEntry[] memory wasmImports = new ImportEntry[](1);
+        wasmImports[0] = ImportEntry("@alice/zk", "modules/alice/zk@1.js");
+
+        vm.prank(alice);
+        (bytes32 zkModId, ) = registry.publishModule(
+            ModuleInput({
+                namespace: "alice",
+                slug: "zk",
+                kind: ModuleKind.Tab,
+                label: "ZK Prover",
+                entrySpecifier: "@alice/zk",
+                manifestEthfsFile: "",
+                provides: new bytes32[](0),
+                requires: new bytes32[](0),
+                extension: address(0),
+                assets: wasmAssets,
+                imports: wasmImports
+            })
+        );
+
+        ModuleRef[] memory zkAppMods = new ModuleRef[](2);
+        zkAppMods[0] = ModuleRef(coreId, 1);
+        zkAppMods[1] = ModuleRef(zkModId, 1);
+
+        vm.prank(alice);
+        address zkAppAddr = factory.createCustomApp(
+            "ZK App",
+            zkAppMods,
+            new ModuleConfigInput[](0),
+            bytes32(uint256(100)),
+            false
+        );
+        ModulethApp zkApp = ModulethApp(zkAppAddr);
+
+        (, , KeyValue[] memory zkHeaders) = zkApp.request(new string[](0), new KeyValue[](0));
+        assertTrue(LibString.contains(zkHeaders[1].value, "'wasm-unsafe-eval'"));
+
+        vm.prank(alice);
+        zkApp.renounceAndFreeze();
+        assertTrue(zkApp.frozen());
+        assertEq(zkApp.owner(), address(0));
     }
 
     /*//////////////////////////////////////////////////////////////

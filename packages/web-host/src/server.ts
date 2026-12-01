@@ -9,7 +9,7 @@ import {
   http,
   isAddress,
 } from "viem";
-import { modulethFactoryAbi } from "@moduleth/ethfs-utils";
+import { erc8244Abi, modulethFactoryAbi } from "@moduleth/ethfs-utils";
 
 /**
  * Binary-safe ERC-5219 ABI: `body` is decoded as raw `bytes` (`Hex`) instead of UTF-8 `string`
@@ -48,6 +48,7 @@ const binaryErc5219Abi = [
 
 export interface GatewayOptions {
   port?: number;
+  defaultChainId?: number;
   rpcOverrides?: Record<number, string>;
   deployManifestPath?: string;
 }
@@ -58,8 +59,63 @@ interface CachedAsset {
   headers: ReadonlyArray<{ key: string; value: string }>;
 }
 
+export interface SubdomainTarget {
+  prefix: "app" | "factory";
+  chainId: number;
+  targetAddress: Address;
+}
+
+/**
+ * Parses wildcard subdomain origins for strict browser Same-Origin isolation:
+ * - `<0xAddr>.<chainId>.<domain>`          -> app on `<chainId>`
+ * - `<0xAddr>.factory.<chainId>.<domain>`  -> factory on `<chainId>`
+ * - `<0xAddr>.<domain>`                    -> app on `defaultChainId`
+ */
+export function parseSubdomainTarget(
+  hostHeader: string | undefined,
+  defaultChainId: number
+): SubdomainTarget | null {
+  if (!hostHeader) return null;
+  const hostname = hostHeader.split(":")[0].trim().toLowerCase();
+  if (!hostname || hostname === "localhost" || /^\d+\.\d+\.\d+\.\d+$/.test(hostname)) {
+    return null;
+  }
+
+  const labels = hostname.split(".");
+  if (labels.length < 2) return null;
+
+  const first = labels[0];
+  if (!/^0x[a-f0-9]{40}$/.test(first) || !isAddress(first, { strict: false })) {
+    return null;
+  }
+
+  if (labels.length >= 4 && labels[1] === "factory" && /^\d+$/.test(labels[2])) {
+    return {
+      prefix: "factory",
+      chainId: Number(labels[2]),
+      targetAddress: first as Address,
+    };
+  }
+
+  if (labels.length >= 3 && /^\d+$/.test(labels[1])) {
+    return {
+      prefix: "app",
+      chainId: Number(labels[1]),
+      targetAddress: first as Address,
+    };
+  }
+
+  return {
+    prefix: "app",
+    chainId: defaultChainId,
+    targetAddress: first as Address,
+  };
+}
+
 export function createGatewayServer(opts: GatewayOptions = {}) {
   const rpcMap: Record<number, string> = {
+    1: process.env.ETH_RPC_URL || "https://ethereum-rpc.publicnode.com",
+    11155111: process.env.SEPOLIA_RPC_URL || "https://ethereum-sepolia-rpc.publicnode.com",
     31337: process.env.ANVIL_RPC_URL || "http://127.0.0.1:8545",
     84532: process.env.BASE_SEPOLIA_RPC_URL || "https://sepolia.base.org",
     8453: process.env.BASE_RPC_URL || "https://mainnet.base.org",
@@ -70,6 +126,27 @@ export function createGatewayServer(opts: GatewayOptions = {}) {
   const immutableCache = new Map<string, CachedAsset>();
   const deployFile =
     opts.deployManifestPath || resolve(process.cwd(), ".local-deploy.json");
+
+  function readDeployManifest(): {
+    chainId: number;
+    fileStore: Address;
+    registry: Address;
+    factory: Address;
+    sampleApp?: Address;
+  } | null {
+    if (!existsSync(deployFile)) return null;
+    try {
+      return JSON.parse(readFileSync(deployFile, "utf8"));
+    } catch {
+      return null;
+    }
+  }
+
+  function resolveDefaultChainId(): number {
+    if (opts.defaultChainId) return opts.defaultChainId;
+    const manifest = readDeployManifest();
+    return manifest?.chainId ?? 8453;
+  }
 
   function getClient(chainId: number) {
     let client = clients.get(chainId);
@@ -94,13 +171,13 @@ export function createGatewayServer(opts: GatewayOptions = {}) {
     searchParams: URLSearchParams
   ) {
     const chainId = Number(chainIdStr);
-    if (!Number.isInteger(chainId) || !isAddress(targetAddress)) {
+    if (!Number.isInteger(chainId) || !isAddress(targetAddress, { strict: false })) {
       res.writeHead(400, { "Content-Type": "text/plain; charset=utf-8" });
       res.end("Invalid chainId or contract address");
       return;
     }
 
-    // Ensure trailing slash on root so relative importmap paths ("./modules/...") resolve inside this app
+    // Ensure trailing slash on path-mounted root so relative importmap paths ("./modules/...") resolve inside this app
     if (restPath === undefined) {
       const qs = searchParams.toString();
       res.writeHead(302, {
@@ -172,20 +249,55 @@ export function createGatewayServer(opts: GatewayOptions = {}) {
     res.end(payload);
   }
 
-  async function renderHome(res: ServerResponse) {
-    let deployInfo: {
-      chainId: number;
-      fileStore: Address;
-      registry: Address;
-      factory: Address;
-      sampleApp?: Address;
-    } | null = null;
-
-    if (existsSync(deployFile)) {
-      try {
-        deployInfo = JSON.parse(readFileSync(deployFile, "utf8"));
-      } catch {}
+  async function handleStandaloneExport(
+    res: ServerResponse,
+    chainIdStr: string,
+    targetAddress: string,
+    download: boolean
+  ) {
+    const chainId = Number(chainIdStr);
+    if (!Number.isInteger(chainId) || !isAddress(targetAddress, { strict: false })) {
+      res.writeHead(400, { "Content-Type": "text/plain; charset=utf-8" });
+      res.end("Invalid chainId or contract address");
+      return;
     }
+
+    const client = getClient(chainId);
+    const htmlDoc = await client.readContract({
+      address: targetAddress as Address,
+      abi: erc8244Abi,
+      functionName: "html",
+    });
+
+    const headers: Record<string, string> = {
+      "Content-Type": "text/html; charset=utf-8",
+    };
+    if (download) {
+      const short = `${targetAddress.slice(0, 8).toLowerCase()}-${chainId}`;
+      headers["Content-Disposition"] = `attachment; filename="moduleth-${short}.html"`;
+    }
+    res.writeHead(200, headers);
+    res.end(htmlDoc);
+  }
+
+  function buildIsolatedOriginUrl(
+    req: IncomingMessage,
+    chainId: number,
+    appAddress: string
+  ): string {
+    const rawHost = req.headers.host || "localhost:3000";
+    const [, portPart] = rawHost.split(":");
+    const portSuffix = portPart ? `:${portPart}` : "";
+    const hostOnly = rawHost.split(":")[0].toLowerCase();
+    const baseDomain =
+      hostOnly === "127.0.0.1" || hostOnly === "localhost"
+        ? "localhost"
+        : hostOnly;
+    return `http://${appAddress.toLowerCase()}.${chainId}.${baseDomain}${portSuffix}/`;
+  }
+
+  async function renderHome(req: IncomingMessage, res: ServerResponse) {
+    const deployInfo = readDeployManifest();
 
     let appsHtml = `<p style="color:#8b95ab">No local deployment found yet. Run <code>pnpm dev:spine</code> or <code>pnpm seed:local</code>.</p>`;
 
@@ -202,15 +314,27 @@ export function createGatewayServer(opts: GatewayOptions = {}) {
           apps.length === 0
             ? `<p style="color:#8b95ab">Factory deployed, 0 apps spawned yet.</p>`
             : `<ul style="list-style:none;padding:0;margin:0;display:grid;gap:.75rem">${apps
-                .map(
-                  (a) => `<li style="padding:.9rem 1rem;border:1px solid #232a3b;border-radius:.6rem;background:#131722;display:flex;justify-content:space-between;align-items:center;gap:1rem;flex-wrap:wrap">
+                .map((a) => {
+                  const isolatedUrl = buildIsolatedOriginUrl(
+                    req,
+                    deployInfo.chainId,
+                    a.app
+                  );
+                  const badge = a.frozenAtCreation
+                    ? `<span style="font-size:.7rem;padding:.15rem .45rem;border-radius:999px;border:1px solid rgba(46,204,113,.35);color:#5be39b;background:rgba(46,204,113,.08);margin-left:.45rem">Born Frozen</span>`
+                    : "";
+                  return `<li style="padding:.9rem 1rem;border:1px solid #232a3b;border-radius:.6rem;background:#131722;display:flex;justify-content:space-between;align-items:center;gap:1rem;flex-wrap:wrap">
                     <div>
-                      <div style="font-weight:650">${escapeHtml(a.initialTitle)}</div>
-                      <code style="font-size:.78rem;color:#8b95ab">web3://${a.app}:${deployInfo!.chainId}/</code>
+                      <div style="font-weight:650">${escapeHtml(a.initialTitle)}${badge}</div>
+                      <code style="font-size:.78rem;color:#8b95ab">web3://${a.app}:${deployInfo.chainId}/</code>
                     </div>
-                    <a href="/app/${deployInfo!.chainId}/${a.app}/" style="padding:.42rem .85rem;border-radius:.45rem;background:#5b8cff;color:#fff;text-decoration:none;font-size:.84rem;font-weight:600">Open On-Chain App &rarr;</a>
-                  </li>`
-                )
+                    <div style="display:flex;align-items:center;gap:.5rem;flex-wrap:wrap">
+                      <a href="${isolatedUrl}" style="padding:.42rem .85rem;border-radius:.45rem;background:#5b8cff;color:#fff;text-decoration:none;font-size:.84rem;font-weight:600">Open Isolated Origin &rarr;</a>
+                      <a href="/app/${deployInfo.chainId}/${a.app}/" style="padding:.4rem .65rem;border-radius:.45rem;border:1px solid #232a3b;color:#e8ecf4;text-decoration:none;font-size:.78rem">Path Route</a>
+                      <a href="/standalone/${deployInfo.chainId}/${a.app}.html?download=1" style="padding:.4rem .65rem;border-radius:.45rem;border:1px solid #232a3b;color:#8fb2ff;text-decoration:none;font-size:.78rem" title="Export single-call ERC-8244 standalone HTML">ERC-8244 .html</a>
+                    </div>
+                  </li>`;
+                })
                 .join("")}</ul>`;
       } catch (err) {
         appsHtml = `<p style="color:#ff9b9b">Could not reach RPC for chain ${deployInfo.chainId}: ${escapeHtml(
@@ -220,10 +344,10 @@ export function createGatewayServer(opts: GatewayOptions = {}) {
     }
 
     const html = `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/><title>Moduleth Companion Host</title>
-    <style>body{margin:0;background:#0b0d12;color:#e8ecf4;font-family:ui-sans-serif,system-ui,-apple-system,sans-serif;padding:2.5rem 1.25rem}main{max-width:780px;margin:0 auto}code{color:#8fb2ff}</style></head>
+    <style>body{margin:0;background:#0b0d12;color:#e8ecf4;font-family:ui-sans-serif,system-ui,-apple-system,sans-serif;padding:2.5rem 1.25rem}main{max-width:820px;margin:0 auto}code{color:#8fb2ff}</style></head>
     <body><main>
       <h1 style="margin:0 0 .35rem;font-size:1.55rem">Moduleth Companion Gateway</h1>
-      <p style="margin:0 0 1.75rem;color:#8b95ab;font-size:.92rem">ERC-5219 + ERC-7618 (gzip) companion web host resolving 100% on-chain EthFS modular apps.</p>
+      <p style="margin:0 0 1.75rem;color:#8b95ab;font-size:.92rem">Subdomain-isolated ERC-5219 + ERC-7618 (gzip) + ERC-8244 (<code>html()</code>) companion host resolving 100% on-chain EthFS modular apps.</p>
       ${
         deployInfo
           ? `<div style="margin-bottom:1.5rem;padding:.9rem 1rem;border:1px solid #232a3b;border-radius:.6rem;background:#131722;font-size:.82rem;display:grid;gap:.35rem">
@@ -251,12 +375,42 @@ export function createGatewayServer(opts: GatewayOptions = {}) {
         return;
       }
 
-      if (url.pathname === "/") {
-        await renderHome(res);
+      // 1. Subdomain Origin Isolation (`<0xAddr>.<chainId>.localhost:3000/...`)
+      const subTarget = parseSubdomainTarget(
+        req.headers.host,
+        resolveDefaultChainId()
+      );
+      if (subTarget) {
+        const subRestPath = url.pathname.replace(/^\/+/, "");
+        await handleErc5219Route(
+          req,
+          res,
+          subTarget.prefix,
+          String(subTarget.chainId),
+          subTarget.targetAddress,
+          subRestPath,
+          url.searchParams
+        );
         return;
       }
 
-      // Match /app/:chainId/:address or /app/:chainId/:address/...
+      if (url.pathname === "/") {
+        await renderHome(req, res);
+        return;
+      }
+
+      // 2. Standalone ERC-8244 `html()` export (`/standalone/:chainId/:address` or `.html`)
+      const standaloneMatch = url.pathname.match(
+        /^\/standalone\/(\d+)\/(0x[a-fA-F0-9]{40})(?:\.html)?$/
+      );
+      if (standaloneMatch) {
+        const [, chainIdStr, addr] = standaloneMatch;
+        const download = url.searchParams.get("download") === "1";
+        await handleStandaloneExport(res, chainIdStr, addr, download);
+        return;
+      }
+
+      // 3. Path-based fallback (`/app/:chainId/:address/...` or `/factory/:chainId/:address/...`)
       const match = url.pathname.match(
         /^\/(app|factory)\/(\d+)\/(0x[a-fA-F0-9]{40})(?:\/(.*))?$/
       );

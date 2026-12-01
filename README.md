@@ -1,6 +1,6 @@
 # Moduleth
 
-Maximally on-chain, composable web apps built from EthFS (`FileStore`) bundles, ERC-5219 (`web3://`) contract servers, Trystero WebRTC P2P rooms, and Automerge CRDT documents.
+Maximally on-chain, composable web apps built from EthFS (`FileStore`) bundles, dual-mode ERC-5219 (`web3://`) + ERC-8244 (`html()`) contract servers, Trystero WebRTC P2P rooms, and Automerge CRDT documents.
 
 See [ARCHITECTURE.md](./ARCHITECTURE.md) for the complete protocol design and milestone tracker.
 
@@ -15,7 +15,7 @@ pnpm build
 pnpm dev:spine
 ```
 
-Then open **http://127.0.0.1:3000/** in your browser and click **Open On-Chain App**.
+Then open **http://127.0.0.1:3000/** in your browser and click **Open Isolated Origin** (or export a zero-gateway standalone `ERC-8244 .html` file directly from the contract).
 
 ## Running Tests
 

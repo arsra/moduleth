@@ -2,29 +2,28 @@
 pragma solidity ^0.8.26;
 
 import {DynamicBufferLib} from "solady/utils/DynamicBufferLib.sol";
-import {LibString} from "solady/utils/LibString.sol";
 import {IFileStore} from "ethfs/IFileStore.sol";
 import {IERC5219, KeyValue} from "./interfaces/IERC5219.sol";
+import {IERC8244} from "./interfaces/IERC8244.sol";
 import {IModuleExtension} from "./interfaces/IModuleExtension.sol";
 import {ModuleRegistry} from "./ModuleRegistry.sol";
+import {ModulethRenderer} from "./ModulethRenderer.sol";
 import {
     AssetRef,
-    ImportEntry,
     ModuleConfigInput,
-    ModuleKind,
     ModuleRecord,
     ModuleRef
 } from "./types/ModuleTypes.sol";
-import {JsonEscape} from "./utils/JsonEscape.sol";
 
-/// @title ModulethApp — Composable ERC-5219 on-chain web app instance backed by EthFS
-contract ModulethApp is IERC5219 {
+/// @title ModulethApp — Composable ERC-5219 & ERC-8244 on-chain web app instance backed by EthFS
+contract ModulethApp is IERC5219, IERC8244 {
     using DynamicBufferLib for DynamicBufferLib.DynamicBuffer;
 
     bytes32 public constant ADMIN_MODULE_ID = keccak256("official/admin");
 
     address public immutable registry;
     address public immutable fileStore;
+    address public immutable renderer;
 
     bool private _initialized;
     address public owner;
@@ -34,7 +33,7 @@ contract ModulethApp is IERC5219 {
     ModuleRef[] internal _activeModules;
     mapping(bytes32 moduleId => string configJson) public moduleConfigs;
 
-    event AppInitialized(address indexed owner, string title, uint256 moduleCount);
+    event AppInitialized(address indexed owner, string title, uint256 moduleCount, bool frozen);
     event ModulesUpdated(uint256 moduleCount);
     event ModuleConfigUpdated(bytes32 indexed moduleId, string configJson);
     event TitleUpdated(string newTitle);
@@ -46,6 +45,7 @@ contract ModulethApp is IERC5219 {
     error AppIsFrozen();
     error InvalidOwner();
     error ModuleNotInstalled(bytes32 moduleId);
+    error AssetNotFound(string routePath);
 
     modifier onlyOwner() {
         if (msg.sender != owner) revert Unauthorized();
@@ -57,9 +57,10 @@ contract ModulethApp is IERC5219 {
         _;
     }
 
-    constructor(address _registry, address _fileStore) {
+    constructor(address _registry, address _fileStore, address _renderer) {
         registry = _registry;
         fileStore = _fileStore;
+        renderer = _renderer;
         _initialized = true; // Lock implementation contract
     }
 
@@ -67,10 +68,11 @@ contract ModulethApp is IERC5219 {
         address initialOwner,
         string calldata title,
         ModuleRef[] calldata initialModules,
-        ModuleConfigInput[] calldata initialConfigs
+        ModuleConfigInput[] calldata initialConfigs,
+        bool initialFrozen
     ) external {
         if (_initialized) revert AlreadyInitialized();
-        if (initialOwner == address(0)) revert InvalidOwner();
+        if (!initialFrozen && initialOwner == address(0)) revert InvalidOwner();
         _initialized = true;
 
         owner = initialOwner;
@@ -91,7 +93,12 @@ contract ModulethApp is IERC5219 {
             }
         }
 
-        emit AppInitialized(initialOwner, title, initialModules.length);
+        if (initialFrozen) {
+            frozen = true;
+            emit AppFrozen();
+        }
+
+        emit AppInitialized(initialOwner, title, initialModules.length, initialFrozen);
     }
 
     function getActiveModules() external view returns (ModuleRef[] memory) {
@@ -180,6 +187,15 @@ contract ModulethApp is IERC5219 {
         emit AppFrozen();
     }
 
+    /// @notice Atomically renounces ownership to address(0) and freezes the app permanently
+    function renounceAndFreeze() external onlyOwner whenNotFrozen {
+        address prev = owner;
+        owner = address(0);
+        frozen = true;
+        emit OwnershipTransferred(prev, address(0));
+        emit AppFrozen();
+    }
+
     /*//////////////////////////////////////////////////////////////
                        ERC-5219 / ERC-6944 SERVER
     //////////////////////////////////////////////////////////////*/
@@ -202,9 +218,12 @@ contract ModulethApp is IERC5219 {
             (resource.length == 1 &&
                 (bytes(resource[0]).length == 0 || _eq(resource[0], "index.html")))
         ) {
-            headers = new KeyValue[](1);
+            (string memory indexHtml, string memory httpCsp) = ModulethRenderer(renderer)
+                .renderIndex(_buildRenderInput());
+            headers = new KeyValue[](2);
             headers[0] = KeyValue("Content-Type", "text/html; charset=utf-8");
-            return (200, _renderIndexHtml(), headers);
+            headers[1] = KeyValue("Content-Security-Policy", httpCsp);
+            return (200, indexHtml, headers);
         }
 
         string memory reqPath = _joinPath(resource);
@@ -239,144 +258,40 @@ contract ModulethApp is IERC5219 {
         return (404, "Not Found", headers);
     }
 
-    function _renderIndexHtml() internal view returns (string memory) {
-        ModuleRegistry reg = ModuleRegistry(registry);
+    /*//////////////////////////////////////////////////////////////
+              ERC-8244 DIRECT CONTRACT HTML & ASSET VIEW
+    //////////////////////////////////////////////////////////////*/
+
+    function html() external view override returns (string memory) {
+        return ModulethRenderer(renderer).renderStandalone(_buildRenderInput());
+    }
+
+    /// @notice Binary-safe raw EthFS asset reader used by the standalone ERC-8244 `html()` bootstrapper (`0xf494a84a`)
+    function rawAsset(string calldata routePath) external view returns (bytes memory) {
+        (bool found, AssetRef memory asset) = _findAsset(routePath);
+        if (!found) revert AssetNotFound(routePath);
+        return bytes(IFileStore(fileStore).getFile(asset.ethfsFilename).read());
+    }
+
+    /*//////////////////////////////////////////////////////////////
+                            INTERNAL HELPERS
+    //////////////////////////////////////////////////////////////*/
+
+    function _buildRenderInput() internal view returns (ModulethRenderer.RenderInput memory inp) {
         uint256 len = _activeModules.length;
-        ModuleRecord[] memory records = new ModuleRecord[](len);
-        uint256 totalImports = 0;
-        string memory kernelEntry = "@moduleth/core";
-
+        string[] memory cfgs = new string[](len);
         for (uint256 i = 0; i < len; i++) {
-            records[i] = reg.getModuleVersion(_activeModules[i].moduleId, _activeModules[i].version);
-            totalImports += records[i].imports.length;
-            if (records[i].kind == ModuleKind.Kernel && bytes(records[i].entrySpecifier).length > 0) {
-                kernelEntry = records[i].entrySpecifier;
-            }
+            cfgs[i] = moduleConfigs[_activeModules[i].moduleId];
         }
-
-        bool hasImplicitAdmin = false;
-        ModuleRecord memory adminRec;
-        if (!frozen && !_containsModuleMem(_activeModules, ADMIN_MODULE_ID)) {
-            uint32 adminVer = reg.latestVersion(ADMIN_MODULE_ID);
-            if (adminVer > 0) {
-                hasImplicitAdmin = true;
-                adminRec = reg.getModuleVersion(ADMIN_MODULE_ID, adminVer);
-                totalImports += adminRec.imports.length;
-            }
-        }
-
-        DynamicBufferLib.DynamicBuffer memory buf;
-        buf.p("<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"/>");
-        buf.p("<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"/>");
-        buf.p("<title>");
-        buf.p(bytes(JsonEscape.escapeHtml(appTitle)));
-        buf.p("</title>");
-        buf.p(
-            "<style>:root{color-scheme:dark light;--bg:#0b0d12;--panel:#131722;--border:#232a3b;--text:#e8ecf4;--muted:#8b95ab;--accent:#5b8cff}html,body{margin:0;height:100%;background:var(--bg);color:var(--text);font-family:ui-sans-serif,system-ui,-apple-system,sans-serif}#app{height:100%}</style>"
-        );
-
-        // 1. Dynamic ES Importmap
-        buf.p("<script type=\"importmap\">{\"imports\":{");
-        bytes32[] memory seenSpecs = new bytes32[](totalImports);
-        uint256 seenCount = 0;
-        for (uint256 i = 0; i < len; i++) {
-            seenCount = _appendImports(buf, records[i].imports, seenSpecs, seenCount);
-        }
-        if (hasImplicitAdmin) {
-            seenCount = _appendImports(buf, adminRec.imports, seenSpecs, seenCount);
-        }
-        buf.p("}}</script>");
-
-        // 2. Canonical On-Chain Boot Payload
-        buf.p("<script id=\"moduleth-boot\" type=\"application/json\">{");
-        buf.p("\"chainId\":");
-        buf.p(bytes(LibString.toString(block.chainid)));
-        buf.p(",\"appAddress\":\"");
-        buf.p(bytes(LibString.toHexStringChecksummed(address(this))));
-        buf.p("\",\"registryAddress\":\"");
-        buf.p(bytes(LibString.toHexStringChecksummed(registry)));
-        buf.p("\",\"fileStoreAddress\":\"");
-        buf.p(bytes(LibString.toHexStringChecksummed(fileStore)));
-        buf.p("\",\"appTitle\":\"");
-        buf.p(bytes(JsonEscape.escapeJson(appTitle)));
-        buf.p("\",\"owner\":\"");
-        buf.p(bytes(LibString.toHexStringChecksummed(owner)));
-        buf.p("\",\"frozen\":");
-        buf.p(frozen ? bytes("true") : bytes("false"));
-        if (hasImplicitAdmin && bytes(adminRec.entrySpecifier).length > 0) {
-            buf.p(",\"adminEntry\":\"");
-            buf.p(bytes(JsonEscape.escapeJson(adminRec.entrySpecifier)));
-            buf.p("\"");
-        }
-        buf.p(",\"modules\":[");
-        for (uint256 i = 0; i < len; i++) {
-            if (i > 0) buf.p(",");
-            _appendModuleBootJson(buf, records[i], moduleConfigs[records[i].moduleId]);
-        }
-        buf.p("]}</script>");
-
-        // 3. Kernel Entrypoint
-        buf.p("</head><body><div id=\"app\"></div><script type=\"module\">import \"");
-        buf.p(bytes(JsonEscape.escapeJson(kernelEntry)));
-        buf.p("\";</script></body></html>");
-
-        return string(buf.data);
-    }
-
-    function _appendModuleBootJson(
-        DynamicBufferLib.DynamicBuffer memory buf,
-        ModuleRecord memory rec,
-        string memory cfg
-    ) internal pure {
-        buf.p("{\"moduleId\":\"");
-        buf.p(bytes(LibString.toHexString(uint256(rec.moduleId), 32)));
-        buf.p("\",\"name\":\"");
-        buf.p(bytes(JsonEscape.escapeJson(rec.namespace)));
-        buf.p("/");
-        buf.p(bytes(JsonEscape.escapeJson(rec.slug)));
-        buf.p("\",\"version\":");
-        buf.p(bytes(LibString.toString(rec.version)));
-        buf.p(",\"kind\":\"");
-        buf.p(bytes(_kindName(rec.kind)));
-        buf.p("\",\"label\":\"");
-        buf.p(bytes(JsonEscape.escapeJson(rec.label)));
-        buf.p("\",\"entry\":\"");
-        buf.p(bytes(JsonEscape.escapeJson(rec.entrySpecifier)));
-        buf.p("\",\"official\":");
-        buf.p(rec.official ? bytes("true") : bytes("false"));
-        buf.p(",\"extension\":\"");
-        buf.p(bytes(LibString.toHexStringChecksummed(rec.extension)));
-        buf.p("\",\"configJson\":\"");
-        buf.p(bytes(JsonEscape.escapeJson(cfg)));
-        buf.p("\"}");
-    }
-
-    function _appendImports(
-        DynamicBufferLib.DynamicBuffer memory buf,
-        ImportEntry[] memory entries,
-        bytes32[] memory seenSpecs,
-        uint256 seenCount
-    ) internal pure returns (uint256) {
-        for (uint256 j = 0; j < entries.length; j++) {
-            bytes32 specHash = keccak256(bytes(entries[j].specifier));
-            bool already = false;
-            for (uint256 k = 0; k < seenCount; k++) {
-                if (seenSpecs[k] == specHash) {
-                    already = true;
-                    break;
-                }
-            }
-            if (!already) {
-                if (seenCount > 0) buf.p(",");
-                seenSpecs[seenCount++] = specHash;
-                buf.p("\"");
-                buf.p(bytes(JsonEscape.escapeJson(entries[j].specifier)));
-                buf.p("\":\"./");
-                buf.p(bytes(JsonEscape.escapeJson(entries[j].routePath)));
-                buf.p("\"");
-            }
-        }
-        return seenCount;
+        inp = ModulethRenderer.RenderInput({
+            appAddress: address(this),
+            fileStore: fileStore,
+            owner: owner,
+            frozen: frozen,
+            appTitle: appTitle,
+            activeModules: _activeModules,
+            moduleConfigs: cfgs
+        });
     }
 
     function _findAsset(string memory reqPath) internal view returns (bool, AssetRef memory) {
@@ -445,12 +360,6 @@ contract ModulethApp is IERC5219 {
             first = false;
         }
         return string(buf.data);
-    }
-
-    function _kindName(ModuleKind kind) internal pure returns (string memory) {
-        if (kind == ModuleKind.Kernel) return "kernel";
-        if (kind == ModuleKind.Service) return "service";
-        return "tab";
     }
 
     function _getInstalledVersion(bytes32 moduleId) internal view returns (bool, uint32) {

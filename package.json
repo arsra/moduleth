@@ -7,6 +7,7 @@
   "scripts": {
     "build": "pnpm -r --filter './packages/*' build",
     "test:contracts": "forge test --root contracts -vv",
+    "size:contracts": "forge build --root contracts --sizes",
     "test": "pnpm test:contracts && pnpm -r --filter './packages/*' test",
     "seed:local": "node --import tsx scripts/seed-local.ts",
     "verify:spine": "node --import tsx scripts/verify-spine.ts",

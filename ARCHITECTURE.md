@@ -1,6 +1,6 @@
 # Moduleth — Architecture & Milestone Specification
 
-A maximally on-chain, composable web application protocol where feature bundles live in **EthFS (`FileStore`)**, smart contracts act as multi-route **`web3://` (ERC-5219)** servers that dynamically assemble ES importmaps and module manifests, and spawned app instances run serverless P2P features (**Trystero** + **Automerge**) alongside optional on-chain state extensions.
+A maximally on-chain, composable web application protocol where feature bundles live in **EthFS (`FileStore`)**, smart contracts act as dual-mode **`web3://` (ERC-5219)** and **Contract-Hosted HTML (ERC-8244 `html()`)** servers that dynamically assemble ES importmaps, module manifests, and capability-derived CSPs, and spawned app instances run serverless P2P features (**Trystero** + **Automerge**) alongside optional on-chain state extensions.
 
 ---
 
@@ -8,23 +8,26 @@ A maximally on-chain, composable web application protocol where feature bundles 
 
 - [x] **Milestone 1 — The End-to-End Spine** *(Completed)*
   - Monorepo scaffold (`pnpm` + Foundry `contracts/`)
-  - `ModuleRegistry.sol`, `ModulethApp.sol` (ERC-5219 + ERC-7618 `gzip` + dynamic `importmap` + `freeze()`), `ModulethFactory.sol`, `BoardExtension.sol` + Foundry tests (`pnpm test:contracts`)
+  - `ModuleRegistry.sol`, `ModulethApp.sol`, `ModulethRenderer.sol` (dual-mode ERC-5219 `request()` + ERC-8244 standalone `html()` / `rawAsset()`, ERC-7618 `gzip`, dynamic `importmap`, on-chain capability-derived CSP with `sha256` script hashes, `freeze()` & `renounceAndFreeze()`), `ModulethFactory.sol` (`freezeOnCreate`), `BoardExtension.sol` + Foundry tests (`pnpm test:contracts`)
   - `@moduleth/ethfs-utils` chunker/uploader + local Anvil `FileStore` (`0xFe1411d6864592549AdE050215482e4385dFa0FB`)
-  - `@moduleth/core` (`4.3 KB` gzipped Host Kernel: UI slots, service container, EIP-6963 multi-wallet discovery, instant WebCrypto guest key + zero-RPC EIP-712 wallet delegation) + `official/inspector` (`1.3 KB` gzipped Preact module)
-  - `@moduleth/web-host` (binary-safe `/app/:chainId/:appAddress/` ERC-5219 gateway) + one-command local spine (`pnpm dev:spine` & `pnpm verify:spine`)
+  - `@moduleth/core` (`5.0 KB` gzipped Host Kernel: UI slots, service container, EIP-6963 multi-wallet discovery, instant WebCrypto guest key + zero-RPC EIP-712 wallet delegation) + `official/inspector` (`1.3 KB` gzipped Preact module)
+  - `@moduleth/web-host` (subdomain-isolated `<0xAddr>.<chainId>.localhost` + path fallback ERC-5219 gateway + 1-click ERC-8244 `.html` export) + one-command local spine (`pnpm dev:spine` & `pnpm verify:spine`)
 - [ ] **Milestone 2 — The Standard Template (`trystero` + `chat` + `admin`)** *(Next Up)*
-  - `official/trystero` (`trystero/nostr` signaling, deterministic room ID, dual BYO TURN + `relay` IP-privacy mode)
+  - `official/trystero` (`trystero/nostr` signaling, `CAP_TRANSPORT` capability so on-chain CSP permits `wss:`/`https:` signaling, deterministic room ID, dual BYO TURN + `relay` IP-privacy mode)
   - `official/chat` (signed guest/wallet envelopes, creation/owner-configurable `p2p-sync` vs `ephemeral` history via `IndexedDB` + bounded catch-up sync)
-  - `official/admin` (owner-only lazy-loaded drawer: edit module configs, add/remove/upgrade modules, call `freeze()`)
-- [ ] **Milestone 3 — Rich Add-On Official Modules (`automerge` + `whiteboard` + `board`)**
-  - Package `@automerge/automerge` WASM + JS into EthFS (`application/wasm` + `Content-Encoding: gzip`)
+  - `official/admin` (owner-only lazy-loaded drawer: edit module configs, add/remove/upgrade modules, call `freeze()` or zero-owner `renounceAndFreeze()`)
+- [ ] **Milestone 3 — Rich Add-On Official Modules (`automerge` + `whiteboard` + `board` + `rpc`)**
+  - Package `@automerge/automerge` WASM + JS into EthFS (`application/wasm` + `Content-Encoding: gzip`; `CAP_CRDT` / `application/wasm` unlocks `'wasm-unsafe-eval'` in on-chain CSP)
   - `official/automerge` shared CRDT-over-Trystero binary sync service (`Uint8Array` action channel + `IndexedDB` snapshots)
   - `official/whiteboard` collaborative canvas backed by an Automerge document
-  - `official/board` UI reading/posting permanent on-chain announcements via `BoardExtension.sol`
-- [ ] **Milestone 4 — Self-Hosting Launchpad, Custom (BYO) Uploader & Base Sepolia Deploy**
-  - Factory Launchpad UI served both at `/` on `@moduleth/web-host` *and* uploaded to EthFS for `web3://<factory>/`
+  - `official/rpc` (`CAP_RPC`: round-robin public JSON-RPC failover pool + local user RPC override for zero-wallet read resilience in privacy browsers)
+  - `official/board` UI reading/posting permanent on-chain announcements via `BoardExtension.sol` (powered by `official/rpc` for guests + wallet signing for posts)
+- [ ] **Milestone 4 — Self-Hosting Launchpad, Custom Uploader, Naming & Base Deploy**
+  - Factory Launchpad UI served both at `/` on `@moduleth/web-host` *and* uploaded to EthFS for `web3://<factory>/` + `html()`
+  - Creation UX: **Born-Frozen (`freezeOnCreate`) toggle**, **in-browser WebWorker `CREATE2` vanity salt miner** (`0x0000…` app prefixes via `predictAppAddress`), and **1-click standalone `app.html` download**
+  - Naming UX: **1-click ENS (`web3://` ERC-6821 `contenthash`) & Wei Name Service (`.wei` -> `<name>.wei.limo`) binding helpers**
   - In-browser `.js` drag-and-drop (`CompressionStream('gzip')` -> EthFS `FileStore` -> `ModuleRegistry`) + CLI custom module starter template
-  - Base Sepolia / Base Mainnet deployment & verification scripts
+  - Wildcard subdomain DNS (`*.<chain>.<gateway>`) + Base Sepolia / Base Mainnet deployment & verification scripts
 
 ---
 
@@ -33,17 +36,18 @@ A maximally on-chain, composable web application protocol where feature bundles 
 | Area | Decision |
 | :--- | :--- |
 | **Module Primitive** | **EthFS frontend bundle(s) + manifest + optional isolated `IModuleExtension` contract.** Stateless client modules (Trystero, Chat, Whiteboard) need zero custom Solidity (`extension = address(0)`), avoiding `delegatecall` storage-collision risks when mixing third-party modules. |
-| **On-Chain Serving** | **ERC-6860 / ERC-6944 / ERC-5219 (`resolveMode = "5219"`).** `/` dynamically generates `index.html` with an ES `<script type="importmap">` and boot JSON; `./modules/*` and `./vendor/*` stream individual chunks from EthFS `FileStore` on demand. |
+| **On-Chain Serving** | **Dual-mode ERC-5219 (`request`) + Draft ERC-8244 (`html`).** ERC-5219 `/` serves `index.html` with relative `./modules/*` & `./vendor/*` EthFS streaming; ERC-8244 `html()` returns a single-call self-bootstrapping document that fetches `rawAsset()` over JSON-RPC, decompresses via `DecompressionStream('gzip')`, and mounts `blob:` importmaps (compatible with `wei.limo`, `w4eth.io`, and offline `cast call ... > app.html`). |
+| **Security & CSP** | **Subdomain Same-Origin Isolation + On-Chain Capability-Derived CSP.** Gateway serves each app on `<0xAddr>.<chainId>.<domain>` to sandbox `IndexedDB`/`localStorage`/WebCrypto keys. `ModulethRenderer` computes exact `sha256-...` script hashes on-chain (zero `'unsafe-inline'` in gateway mode) and derives `connect-src` and `'wasm-unsafe-eval'` strictly from active module capabilities. |
 | **Compression & Assets** | **Deduplicated shared EthFS vendor ESMs/WASM + ERC-7618 (`Content-Encoding: gzip`).** Shared deps (`preact`, `trystero`, `@automerge/automerge`) are stored once in EthFS; feature and custom modules stay ~2–8 KB gzipped. |
-| **Browser Composition** | **Tiny (~4 KB) Host Kernel + UI Slots + Shared Service Container.** Modules export `setup(ctx)` / `slots` (`mount(el, ctx)`) so modules added *after* creation automatically wire into tabs/header slots and share live singletons (e.g., one Trystero WebRTC room). |
+| **Browser Composition** | **Tiny (~5 KB) Host Kernel + UI Slots + Shared Service Container.** Modules export `setup(ctx)` / `slots` (`mount(el, ctx)`) so modules added *after* creation automatically wire into tabs/header slots and share live singletons (e.g., one Trystero WebRTC room). |
 | **Registry & Validation** | **Singleton `ModuleRegistry` (`official/*` + permissionless user namespaces)** with **append-only immutable versions** and **on-chain `provides` / `requires` capability validation** on create and upgrade. |
-| **Templates & Factory** | **Open Template Catalog + Copy-on-Spawn EIP-1167 (`CREATE2`) App Clones.** Templates are starter blueprints; each spawned app owns an independent copy of its module list and configs. |
-| **Upgrades & Trust** | **Owner-controlled module/config upgrades + one-way `freeze()`.** Composes naturally with EOA, Safe multisig, or `TimelockController` owners; shell UI displays live upgradeability vs. frozen status. |
+| **Templates & Factory** | **Open Template Catalog + Copy-on-Spawn EIP-1167 (`CREATE2`) App Clones.** Templates are starter blueprints; each spawned app owns an independent copy of its module list and configs, with deterministic `predictAppAddress` for vanity salt mining. |
+| **Upgrades & Trust** | **Owner-controlled upgrades + atomic `freezeOnCreate` + `freeze()` / `renounceAndFreeze()`.** Supports iterative setup (EOA, Safe, Timelock) *or* genesis-immutable zero-admin deployments (`tacit.wei` style); shell UI displays live upgradeability vs. frozen status. |
 | **Per-Module Config** | **On-chain JSON config per module + Manifest `configSchema` (+ ABI bytes hook for extensions).** Powers creation-time and post-creation options (e.g., `historyMode: "p2p-sync" \| "ephemeral"` on Chat) injected straight into `/`. |
 | **P2P Connectivity & TURN** | **`trystero/nostr` default**, deterministic room IDs (`moduleth:<chainId>:<appAddress>`), owner on-chain + user local Nostr relay overrides, and **dual BYO TURN** (per-user `localStorage` TURN + IP-hiding `relay` mode + owner `turnCredentialsUrl` for short-lived off-chain tokens or public `coturn`). |
 | **Identity & Wallets** | **Instant local WebCrypto session keypair** (zero-friction guests) + **optional one-time EIP-712 wallet delegation** via **EIP-6963** + `window.ethereum` (ready for `kohaku-extension` & mainstream wallets) with zero per-message popups and zero runtime RPC calls. |
 | **CRDT Layer** | **Real `@automerge/automerge` (WASM + ESM in EthFS)** paired with a reusable Automerge-over-Trystero binary sync service (`Uint8Array` action channel + `IndexedDB` snapshots). |
-| **Creation, Admin & Host** | **On-chain Factory Launchpad (`web3://<factory>/`) + lazy-loaded Owner Drawer (`official/admin`)** + **full companion HTTPS host** serving the Launchpad at `/` and an embedded ERC-5219 gateway at `/app/<chainId>/<appAddress>/`. |
+| **Creation, Admin & Host** | **On-chain Factory Launchpad (`web3://<factory>/`) + lazy-loaded Owner Drawer (`official/admin`)** + **full companion HTTPS host** serving the Launchpad at `/`, subdomain-isolated apps at `<0xAddr>.<chainId>.<domain>`, and standalone ERC-8244 `.html` exports. |
 | **Target Chains & Stack** | **Base** first (Base Sepolia + Base Mainnet + local Anvil `FileStore` at `0xFe1411d6864592549AdE050215482e4385dFa0FB`); **Foundry (Solidity/Solady) + TypeScript + Preact + Vite + CSS variables**; **CLI + in-browser `CompressionStream('gzip')` uploader**. |
 
 ---
@@ -52,36 +56,40 @@ A maximally on-chain, composable web application protocol where feature bundles 
 
 ### 2.1 Canonical EthFS Integration
 - **Canonical `FileStore` Address:** `0xFe1411d6864592549AdE050215482e4385dFa0FB` (identical on Base Mainnet, Base Sepolia, Ethereum Mainnet, Sepolia, Optimism, and local Anvil).
-- Consumer contracts call `IFileStore(fileStore).getFile(filename).read()` (or `readFile(filename)`) to retrieve stitched SSTORE2 bytecode chunks.
+- Consumer contracts call `IFileStore(fileStore).getFile(filename).read()` to retrieve stitched SSTORE2 bytecode chunks.
 
 ### 2.2 `ModuleRegistry.sol`
 - **Namespaces:**
   - `official/<slug>`: Controlled by registry owner.
-  - `<namespace>/<slug>`: Claimable permissionlessly per creator (`registerNamespace(string namespace)`).
+  - `<namespace>/<slug>`: Claimable permissionlessly per creator (`claimNamespace(string namespace)` or auto-claimed on first `publishModule`).
 - **Append-Only Versions (`uint32 version` starting at `1`):**
   - Stores `kind` (`"kernel"`, `"service"`, `"tab"`), `label`, `entrySpecifier`, `manifestEthfsFile`, `bytes32[] provides`, `bytes32[] requires`, `address extension`, `AssetRef[] assets`, and `ImportEntry[] imports`.
-- **Capability Graph Validation:**
+- **Capability Graph Validation & CSP Inputs:**
   - `validateComposition(ModuleRef[] calldata modules)` ensures a `"kernel"` provider is present, no duplicate `moduleId`s exist, and the union of `provides` satisfies every module's `requires`.
+  - Standard capability hashes (`transport`, `crdt`, `wasm`, `rpc`, `network`) also drive capability-scoped `Content-Security-Policy` generation.
 
-### 2.3 `ModulethApp.sol` (EIP-1167 Spawned App Server)
-- **State:** `owner`, `frozen`, `appTitle`, active `ModuleRef[]`, and `mapping(bytes32 moduleId => string configJson)`.
-- **Owner Controls (disabled permanently after `freeze()`):**
+### 2.3 `ModulethApp.sol` & `ModulethRenderer.sol`
+- **State (`ModulethApp`):** `owner`, `frozen`, `appTitle`, active `ModuleRef[]`, and `mapping(bytes32 moduleId => string configJson)`.
+- **Owner Controls (disabled permanently when `frozen == true`, including via creation-time `freezeOnCreate`):**
   - `setModules(ModuleRef[] calldata nextModules, ModuleConfigInput[] calldata configs)`
-  - `setModuleConfig(bytes32 moduleId, string calldata configJson, bytes calldata extensionConfig)`
+  - `setModuleConfig(bytes32 moduleId, string calldata configJson, bytes calldata extensionData)`
   - `setTitle(string calldata newTitle)`
   - `transferOwnership(address newOwner)`
-  - `freeze()`
+  - `freeze()` (locks app while preserving `owner` address for read-only identity in extensions like `BoardExtension`)
+  - `renounceAndFreeze()` (atomically sets `owner = address(0)` and `frozen = true`)
 - **ERC-5219 / ERC-6944 Serving (`resolveMode() = "5219"`):**
-  - `GET /`: Returns HTML5 shell with dynamically generated `<script type="importmap">` (using relative `./` paths) + `<script id="moduleth-boot" type="application/json">` + `<script type="module">import "@moduleth/core";</script>`.
-  - `GET /modules/...` and `GET /vendor/...`: Streams raw or gzipped bytes from EthFS `FileStore` with `Content-Type` and optional `Content-Encoding: gzip` (ERC-7618), plus `Cache-Control: public, max-age=31536000, immutable`. Also serves the latest `official/admin` bundle on non-frozen apps so the owner can lazy-load admin controls without bloating regular visitors.
-  - `GET /manifests/<slug>`: Streams module manifest/schema JSON from EthFS.
+  - `GET /`: Delegates to `ModulethRenderer.renderIndex(...)` to emit an HTML5 shell with `sha256`-hashed `<script type="importmap">`, `<script id="moduleth-boot" type="application/json">`, `sha256`-hashed `<script type="module">`, and capability-derived `Content-Security-Policy` header (`connect-src 'self'` unless `transport`/`rpc`/`network` capabilities are present; `'wasm-unsafe-eval'` only when WASM/CRDT is present).
+  - `GET /modules/...` and `GET /vendor/...`: Streams raw or gzipped bytes from EthFS `FileStore` with `Content-Type`, optional `Content-Encoding: gzip` (ERC-7618), and `Cache-Control: public, max-age=31536000, immutable`. Serves implicit `official/admin` only while `!frozen`.
+  - `GET /manifests/<namespace>/<slug>.json`: Streams module manifest/schema JSON from EthFS.
+- **ERC-8244 Standalone Serving (`html()` + `rawAsset(routePath)`):**
+  - `html()` delegates to `ModulethRenderer.renderStandalone(...)` to return a single-call self-bootstrapping HTML document containing an inline JSON-RPC/EIP-1193 loader (`window.ethereum` -> `?rpc=`/`localStorage` -> public RPC failover pool -> interactive RPC prompt), `DecompressionStream('gzip')` `Blob` URL importmap assembly, and a post-bootstrap `<meta http-equiv="Content-Security-Policy">` lock that revokes `'unsafe-inline'` before module execution.
 
 ### 2.4 `ModulethFactory.sol` & `BoardExtension.sol`
-- **`ModulethFactory`:** Open template catalog (`official` + community templates), `createApp(...)` deploying deterministic `CREATE2` EIP-1167 clones, app indexing, and ERC-5219 Launchpad serving.
+- **`ModulethFactory`:** Open template catalog (`official` + community templates), `createApp(..., bool freezeOnCreate)` and `createCustomApp(..., bool freezeOnCreate)` deploying deterministic `CREATE2` EIP-1167 clones, `predictAppAddress` for vanity salt mining, app indexing (`frozenAtCreation`), and ERC-5219 / ERC-8244 Launchpad serving.
 - **`BoardExtension`:** Isolated `IModuleExtension` storing per-app posting policies (`owner-only` vs `anyone`) and permanent on-chain announcements/posts.
 
 ---
 
 ## 3. Post-V1 Privacy Roadmap Notes (Kohaku / Stealth)
-- `@moduleth/core` includes **EIP-6963** provider discovery from Milestone 1 so `kohaku-extension` and privacy-preserving wallets connect natively.
-- Future composable modules (`official/stealth-pay` via ERC-5564 ~3 KB secp256k1 math, or `@kohaku-eth/plugins` Host adapter) attach cleanly via `setModules()` with zero changes to `ModulethApp.sol` or `@moduleth/core`.
+- `@moduleth/core` includes **EIP-6963** provider discovery from Milestone 1 so `kohaku-extension` and privacy-preserving wallets connect natively, while ERC-8244 `html()` + `renounceAndFreeze()` give privacy frontends the exact zero-gateway, zero-admin censorship resistance of deployments like `tacit.wei`.
+- Future composable modules (`official/stealth-pay` via ERC-5564 ~3 KB secp256k1 math, ZK WASM provers, or `@kohaku-eth/plugins` Host adapter) attach cleanly via `setModules()` with zero changes to `ModulethApp.sol` or `@moduleth/core`.
