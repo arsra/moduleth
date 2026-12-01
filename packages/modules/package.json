@@ -7,6 +7,7 @@
     "test": "tsc --noEmit && node --import tsx test/modules.test.ts"
   },
   "dependencies": {
+    "@automerge/automerge": "^2.2.9",
     "@moduleth/core": "workspace:*",
     "preact": "^10.25.4",
     "trystero": "^0.27.0"

@@ -1,0 +1,44 @@
+{
+  "id": "official/whiteboard",
+  "version": 1,
+  "label": "Collaborative Whiteboard",
+  "description": "Multi-peer collaborative canvas (freehand strokes, lines, rectangles, ellipses, per-author undo, and PNG export) backed by an Automerge WASM CRDT document.",
+  "configSchema": {
+    "type": "object",
+    "properties": {
+      "defaultTool": {
+        "type": "string",
+        "enum": ["pen", "line", "rect", "ellipse"],
+        "default": "pen",
+        "title": "Default Drawing Tool",
+        "description": "Initial drawing tool selected when opening the Whiteboard tab."
+      },
+      "defaultColor": {
+        "type": "string",
+        "default": "#5b8cff",
+        "title": "Default Stroke Color",
+        "description": "Initial CSS hex color for strokes and shapes."
+      },
+      "defaultStrokeWidth": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 24,
+        "default": 4,
+        "title": "Default Stroke Width (px)",
+        "description": "Initial stroke thickness in pixels."
+      },
+      "showGrid": {
+        "type": "boolean",
+        "default": true,
+        "title": "Show Dot Grid",
+        "description": "Display subtle alignment dots behind the canvas."
+      },
+      "readOnlyForGuests": {
+        "type": "boolean",
+        "default": false,
+        "title": "Require Linked 0x Wallet to Draw",
+        "description": "When enabled, unlinked guests can view live collaborative strokes in real time but must link a wallet to draw."
+      }
+    }
+  }
+}

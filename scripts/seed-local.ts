@@ -18,6 +18,7 @@ import {
   CANONICAL_FILESTORE_ADDRESS,
   SAFE_SINGLETON_FACTORY,
   SAFE_SINGLETON_FACTORY_BYTECODE,
+  boardExtensionAbi,
   computeCapabilityId,
   moduleRegistryAbi,
   modulethFactoryAbi,
@@ -160,6 +161,18 @@ export async function seedLocal(rpcUrl = "http://127.0.0.1:8545") {
       contentEncoding: "gzip",
     },
     {
+      filename: "vendor/automerge@2.js.gz",
+      diskPath: resolve(rootDir, "packages/modules/dist/automerge-vendor.js.gz"),
+      contentType: "application/javascript",
+      contentEncoding: "gzip",
+    },
+    {
+      filename: "vendor/automerge@2.wasm.gz",
+      diskPath: resolve(rootDir, "packages/modules/dist/automerge.wasm.gz"),
+      contentType: "application/wasm",
+      contentEncoding: "gzip",
+    },
+    {
       filename: "official/core@1.js.gz",
       diskPath: resolve(rootDir, "packages/core/dist/core.js.gz"),
       contentType: "application/javascript",
@@ -194,6 +207,50 @@ export async function seedLocal(rpcUrl = "http://127.0.0.1:8545") {
       contentType: "application/json",
     },
     {
+      filename: "official/automerge@1.js.gz",
+      diskPath: resolve(rootDir, "packages/modules/dist/automerge.js.gz"),
+      contentType: "application/javascript",
+      contentEncoding: "gzip",
+    },
+    {
+      filename: "official/automerge@1.manifest.json",
+      diskPath: resolve(rootDir, "packages/modules/dist/automerge.manifest.json"),
+      contentType: "application/json",
+    },
+    {
+      filename: "official/whiteboard@1.js.gz",
+      diskPath: resolve(rootDir, "packages/modules/dist/whiteboard.js.gz"),
+      contentType: "application/javascript",
+      contentEncoding: "gzip",
+    },
+    {
+      filename: "official/whiteboard@1.manifest.json",
+      diskPath: resolve(rootDir, "packages/modules/dist/whiteboard.manifest.json"),
+      contentType: "application/json",
+    },
+    {
+      filename: "official/rpc@1.js.gz",
+      diskPath: resolve(rootDir, "packages/modules/dist/rpc.js.gz"),
+      contentType: "application/javascript",
+      contentEncoding: "gzip",
+    },
+    {
+      filename: "official/rpc@1.manifest.json",
+      diskPath: resolve(rootDir, "packages/modules/dist/rpc.manifest.json"),
+      contentType: "application/json",
+    },
+    {
+      filename: "official/board@1.js.gz",
+      diskPath: resolve(rootDir, "packages/modules/dist/board.js.gz"),
+      contentType: "application/javascript",
+      contentEncoding: "gzip",
+    },
+    {
+      filename: "official/board@1.manifest.json",
+      diskPath: resolve(rootDir, "packages/modules/dist/board.manifest.json"),
+      contentType: "application/json",
+    },
+    {
       filename: "official/inspector@1.js.gz",
       diskPath: resolve(rootDir, "packages/modules/dist/inspector.js.gz"),
       contentType: "application/javascript",
@@ -217,6 +274,8 @@ export async function seedLocal(rpcUrl = "http://127.0.0.1:8545") {
   // 5. Register official modules in ModuleRegistry
   const capKernel = computeCapabilityId("kernel");
   const capTransport = computeCapabilityId("transport");
+  const capCrdt = computeCapabilityId("crdt");
+  const capRpc = computeCapabilityId("rpc");
   const zeroAddress = "0x0000000000000000000000000000000000000000" as Address;
 
   const preactAsset = {
@@ -396,6 +455,128 @@ export async function seedLocal(rpcUrl = "http://127.0.0.1:8545") {
     ],
   });
 
+  // 5f. official/automerge (Automerge WASM CRDT Sync Service)
+  await publish({
+    namespace: "official",
+    slug: "automerge",
+    kind: 1, // Service
+    label: "Automerge CRDT Sync",
+    entrySpecifier: "@moduleth/automerge",
+    manifestEthfsFile: "official/automerge@1.manifest.json",
+    provides: [capCrdt],
+    requires: [capTransport],
+    extension: zeroAddress,
+    assets: [
+      {
+        routePath: "vendor/automerge@2.js",
+        ethfsFilename: "vendor/automerge@2.js.gz",
+        contentType: "application/javascript",
+        gzipped: true,
+      },
+      {
+        routePath: "vendor/automerge@2.wasm",
+        ethfsFilename: "vendor/automerge@2.wasm.gz",
+        contentType: "application/wasm",
+        gzipped: true,
+      },
+      {
+        routePath: "modules/official/automerge@1.js",
+        ethfsFilename: "official/automerge@1.js.gz",
+        contentType: "application/javascript",
+        gzipped: true,
+      },
+    ],
+    imports: [
+      { specifier: "@automerge/automerge/slim", routePath: "vendor/automerge@2.js" },
+      { specifier: "@automerge/automerge", routePath: "vendor/automerge@2.js" },
+      {
+        specifier: "@moduleth/automerge",
+        routePath: "modules/official/automerge@1.js",
+      },
+    ],
+  });
+
+  // 5g. official/whiteboard (Collaborative Automerge Canvas Tab)
+  await publish({
+    namespace: "official",
+    slug: "whiteboard",
+    kind: 2, // Tab
+    label: "Whiteboard",
+    entrySpecifier: "@moduleth/whiteboard",
+    manifestEthfsFile: "official/whiteboard@1.manifest.json",
+    provides: [],
+    requires: [capCrdt],
+    extension: zeroAddress,
+    assets: [
+      preactAsset,
+      {
+        routePath: "modules/official/whiteboard@1.js",
+        ethfsFilename: "official/whiteboard@1.js.gz",
+        contentType: "application/javascript",
+        gzipped: true,
+      },
+    ],
+    imports: [
+      ...preactImports,
+      {
+        specifier: "@moduleth/whiteboard",
+        routePath: "modules/official/whiteboard@1.js",
+      },
+    ],
+  });
+
+  // 5h. official/rpc (Round-Robin Public JSON-RPC Failover Service)
+  await publish({
+    namespace: "official",
+    slug: "rpc",
+    kind: 1, // Service
+    label: "JSON-RPC Failover",
+    entrySpecifier: "@moduleth/rpc",
+    manifestEthfsFile: "official/rpc@1.manifest.json",
+    provides: [capRpc],
+    requires: [],
+    extension: zeroAddress,
+    assets: [
+      preactAsset,
+      {
+        routePath: "modules/official/rpc@1.js",
+        ethfsFilename: "official/rpc@1.js.gz",
+        contentType: "application/javascript",
+        gzipped: true,
+      },
+    ],
+    imports: [
+      ...preactImports,
+      { specifier: "@moduleth/rpc", routePath: "modules/official/rpc@1.js" },
+    ],
+  });
+
+  // 5i. official/board (On-Chain Bulletin Board Tab backed by BoardExtension)
+  await publish({
+    namespace: "official",
+    slug: "board",
+    kind: 2, // Tab
+    label: "Board",
+    entrySpecifier: "@moduleth/board",
+    manifestEthfsFile: "official/board@1.manifest.json",
+    provides: [],
+    requires: [capRpc],
+    extension: boardExtension,
+    assets: [
+      preactAsset,
+      {
+        routePath: "modules/official/board@1.js",
+        ethfsFilename: "official/board@1.js.gz",
+        contentType: "application/javascript",
+        gzipped: true,
+      },
+    ],
+    imports: [
+      ...preactImports,
+      { specifier: "@moduleth/board", routePath: "modules/official/board@1.js" },
+    ],
+  });
+
   const coreId = await publicClient.readContract({
     address: registry,
     abi: moduleRegistryAbi,
@@ -413,6 +594,30 @@ export async function seedLocal(rpcUrl = "http://127.0.0.1:8545") {
     abi: moduleRegistryAbi,
     functionName: "computeModuleId",
     args: ["official", "chat"],
+  });
+  const automergeId = await publicClient.readContract({
+    address: registry,
+    abi: moduleRegistryAbi,
+    functionName: "computeModuleId",
+    args: ["official", "automerge"],
+  });
+  const whiteboardId = await publicClient.readContract({
+    address: registry,
+    abi: moduleRegistryAbi,
+    functionName: "computeModuleId",
+    args: ["official", "whiteboard"],
+  });
+  const rpcId = await publicClient.readContract({
+    address: registry,
+    abi: moduleRegistryAbi,
+    functionName: "computeModuleId",
+    args: ["official", "rpc"],
+  });
+  const boardId = await publicClient.readContract({
+    address: registry,
+    abi: moduleRegistryAbi,
+    functionName: "computeModuleId",
+    args: ["official", "board"],
   });
   const inspectorId = await publicClient.readContract({
     address: registry,
@@ -484,7 +689,64 @@ export async function seedLocal(rpcUrl = "http://127.0.0.1:8545") {
   });
   await publicClient.waitForTransactionReceipt({ hash: spineTplTx });
 
-  // 7. Spawn Standard P2P Space sample app
+  // 6c. Register Template #2: Collaborative Workspace (core + trystero + automerge + chat + whiteboard + rpc + board)
+  const collabTplTx = await walletClient.writeContract({
+    address: factory,
+    abi: modulethFactoryAbi,
+    functionName: "createTemplate",
+    args: [
+      {
+        slug: "collab-workspace",
+        title: "Collaborative Workspace",
+        description:
+          "Full-stack EthFS workspace combining Trystero P2P Chat, Automerge WASM Whiteboard, resilient JSON-RPC pool, and permanent On-Chain Board",
+        baseModules: [
+          { moduleId: coreId, version: 1 },
+          { moduleId: trysteroId, version: 1 },
+          { moduleId: automergeId, version: 1 },
+          { moduleId: rpcId, version: 1 },
+          { moduleId: chatId, version: 1 },
+          { moduleId: whiteboardId, version: 1 },
+          { moduleId: boardId, version: 1 },
+        ],
+        defaultConfigs: [
+          {
+            moduleId: chatId,
+            configJson: JSON.stringify({
+              historyMode: "p2p-sync",
+              maxMessages: 200,
+              welcomeBanner:
+                "Collaborative Workspace Chat — signed locally via WebCrypto P-256 & EIP-712 wallet delegations.",
+            }),
+            extensionData: "0x",
+          },
+          {
+            moduleId: whiteboardId,
+            configJson: JSON.stringify({
+              defaultTool: "pen",
+              defaultColor: "#5b8cff",
+              defaultStrokeWidth: 4,
+              showGrid: true,
+            }),
+            extensionData: "0x",
+          },
+          {
+            moduleId: boardId,
+            configJson: JSON.stringify({
+              postingPolicy: "owner-only",
+              pageSize: 25,
+              boardDescription:
+                "Permanent on-chain workspace announcements stored in BoardExtension.sol (readable with zero wallet via official/rpc).",
+            }),
+            extensionData: encodeAbiParameters(parseAbiParameters("uint8"), [0]),
+          },
+        ],
+      },
+    ],
+  });
+  await publicClient.waitForTransactionReceipt({ hash: collabTplTx });
+
+  // 7a. Spawn Standard P2P Space sample app (Template #0)
   const salt = ("0x" + "01".repeat(32)) as Hex;
   const sampleApp = await publicClient.readContract({
     address: factory,
@@ -501,6 +763,35 @@ export async function seedLocal(rpcUrl = "http://127.0.0.1:8545") {
   });
   await publicClient.waitForTransactionReceipt({ hash: spawnTx });
 
+  // 7b. Spawn Collaborative Workspace app (Template #2) + seed a pinned post on BoardExtension
+  const workspaceSalt = ("0x" + "03".repeat(32)) as Hex;
+  const workspaceApp = await publicClient.readContract({
+    address: factory,
+    abi: modulethFactoryAbi,
+    functionName: "predictAppAddress",
+    args: [account.address, workspaceSalt],
+  });
+
+  const spawnWorkspaceTx = await walletClient.writeContract({
+    address: factory,
+    abi: modulethFactoryAbi,
+    functionName: "createApp",
+    args: [2n, "Moduleth Collaborative Workspace", [], [], workspaceSalt, false],
+  });
+  await publicClient.waitForTransactionReceipt({ hash: spawnWorkspaceTx });
+
+  const seedPostTx = await walletClient.writeContract({
+    address: boardExtension,
+    abi: boardExtensionAbi,
+    functionName: "createPost",
+    args: [
+      workspaceApp,
+      "Welcome to the Moduleth Collaborative Workspace! Every JS + Automerge WASM bundle is served directly from EthFS, and this pinned post lives permanently on BoardExtension.",
+      true,
+    ],
+  });
+  await publicClient.waitForTransactionReceipt({ hash: seedPostTx });
+
   const manifest = {
     chainId: 31337,
     rpcUrl,
@@ -510,6 +801,7 @@ export async function seedLocal(rpcUrl = "http://127.0.0.1:8545") {
     boardExtension,
     factory,
     sampleApp,
+    workspaceApp,
   };
   writeFileSync(
     resolve(rootDir, ".local-deploy.json"),

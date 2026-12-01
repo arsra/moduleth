@@ -220,6 +220,33 @@ export function encodeModuleConfigs(moduleId: string): string {
   return `${SELECTORS.moduleConfigs}${padBytes32Word(moduleId)}`;
 }
 
+/**
+ * Automatically derives ABI `extensionData` for known official stateful extensions
+ * (such as `official/board` -> `BoardExtension.PostingPolicy`) when raw hex is omitted.
+ */
+export function deriveExtensionCalldata(
+  moduleName: string,
+  configJson: string,
+  explicitHex?: string
+): string {
+  const trimmedHex = (explicitHex || "").trim();
+  if (trimmedHex && trimmedHex !== "0x" && trimmedHex !== "0X") {
+    return trimmedHex;
+  }
+  if (moduleName === "official/board") {
+    try {
+      const parsed = JSON.parse(configJson || "{}") as {
+        postingPolicy?: string;
+      };
+      const policyVal = parsed?.postingPolicy === "anyone" ? 1 : 0;
+      return `0x${padUintWord(policyVal)}`;
+    } catch {
+      return `0x${padUintWord(0)}`;
+    }
+  }
+  return "0x";
+}
+
 /*//////////////////////////////////////////////////////////////
                            ABI DECODERS
 //////////////////////////////////////////////////////////////*/

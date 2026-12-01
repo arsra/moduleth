@@ -430,6 +430,13 @@ contract ModulethTest is Test {
 
         (, , KeyValue[] memory zkHeaders) = zkApp.request(new string[](0), new KeyValue[](0));
         assertTrue(LibString.contains(zkHeaders[1].value, "'wasm-unsafe-eval'"));
+        string memory zkStandalone = zkApp.html();
+        assertTrue(
+            LibString.contains(
+                zkStandalone,
+                "script-src blob: 'wasm-unsafe-eval'; connect-src blob:"
+            )
+        );
 
         vm.prank(alice);
         zkApp.renounceAndFreeze();

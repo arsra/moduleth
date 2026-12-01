@@ -1,0 +1,32 @@
+{
+  "id": "official/board",
+  "version": 1,
+  "label": "On-Chain Bulletin Board",
+  "description": "Permanent on-chain announcements and community posts stored in BoardExtension.sol, readable with zero wallet via official/rpc.",
+  "configSchema": {
+    "type": "object",
+    "properties": {
+      "postingPolicy": {
+        "type": "string",
+        "enum": ["owner-only", "anyone"],
+        "default": "owner-only",
+        "title": "On-Chain Posting Policy",
+        "description": "owner-only restricts createPost() to the app owner; anyone allows any connected Ethereum wallet to post (only the owner can pin)."
+      },
+      "pageSize": {
+        "type": "integer",
+        "minimum": 5,
+        "maximum": 100,
+        "default": 25,
+        "title": "Posts Per Fetch",
+        "description": "Number of latest posts read per RPC query."
+      },
+      "boardDescription": {
+        "type": "string",
+        "default": "",
+        "title": "Board Header Description",
+        "description": "Optional subtitle displayed above the permanent posts feed."
+      }
+    }
+  }
+}

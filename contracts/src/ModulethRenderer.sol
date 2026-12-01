@@ -120,7 +120,9 @@ contract ModulethRenderer {
         AppViewState memory st = _loadAppViewState(inp.frozen, inp.activeModules);
 
         string memory bootstrapMetaCsp = string.concat(
-            "default-src 'none'; base-uri 'none'; object-src 'none'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; worker-src 'self' blob:; connect-src https: wss: http://127.0.0.1:* http://localhost:* ws://127.0.0.1:* ws://localhost:*; script-src 'self' blob: 'unsafe-inline'",
+            "default-src 'none'; base-uri 'none'; object-src 'none'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; worker-src 'self' blob:; connect-src ",
+            st.hasWasm ? "blob: " : "",
+            "https: wss: http://127.0.0.1:* http://localhost:* ws://127.0.0.1:* ws://localhost:*; script-src 'self' blob: 'unsafe-inline'",
             st.hasWasm ? " 'wasm-unsafe-eval'" : ""
         );
 
@@ -234,13 +236,17 @@ contract ModulethRenderer {
     }
 
     function _standaloneConnectSrc(AppViewState memory st) internal pure returns (string memory) {
+        string memory pre = st.hasWasm ? "blob: " : "";
         if (st.hasTransport) {
-            return "wss: https: ws://127.0.0.1:* ws://localhost:* http://127.0.0.1:* http://localhost:*";
+            return string.concat(
+                pre,
+                "wss: https: ws://127.0.0.1:* ws://localhost:* http://127.0.0.1:* http://localhost:*"
+            );
         }
         if (st.hasRpc || st.hasNetwork) {
-            return "https: http://127.0.0.1:* http://localhost:*";
+            return string.concat(pre, "https: http://127.0.0.1:* http://localhost:*");
         }
-        return "'none'";
+        return st.hasWasm ? "blob:" : "'none'";
     }
 
     function _appendBootScriptTag(

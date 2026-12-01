@@ -15,16 +15,45 @@ import { privateKeyToAccount } from "viem/accounts";
 import { anvil } from "viem/chains";
 import {
   CANONICAL_FILESTORE_ADDRESS,
+  boardExtensionAbi,
   moduleRegistryAbi,
   modulethAppAbi,
   modulethFactoryAbi,
 } from "../packages/ethfs-utils/src/index.ts";
 import {
+  deriveExtensionCalldata,
   encodeRenounceAndFreeze,
   encodeSetModuleConfig,
   encodeSetModules,
   encodeSetTitle,
 } from "../packages/modules/src/admin-abi.ts";
+import {
+  createCrdtService,
+  createMemoryCrdtPersistence,
+} from "../packages/modules/src/automerge.ts";
+import {
+  addStrokeToDoc,
+  getOrderedStrokes,
+  initWhiteboardDoc,
+  type WhiteboardDoc,
+} from "../packages/modules/src/whiteboard-model.ts";
+import { createRpcService } from "../packages/modules/src/rpc-pool.ts";
+import {
+  decodeBoardsResult,
+  decodeGetPostsResult,
+  decodePostCountResult,
+  encodeBoards,
+  encodeCreatePost,
+  encodeGetPosts,
+  encodePostCount,
+  sortBoardPosts,
+} from "../packages/modules/src/board-abi.ts";
+import type { DataPayload } from "trystero";
+import type {
+  TransportChannel,
+  TransportService,
+  TransportStatus,
+} from "../packages/modules/src/types.ts";
 import { seedLocal } from "./seed-local.ts";
 import {
   createGatewayServer,
@@ -40,7 +69,8 @@ const ANVIL_DEFAULT_PK =
 function httpGetWithHost(
   port: number,
   hostHeader: string,
-  path: string
+  path: string,
+  acceptEncoding = "identity"
 ): Promise<{
   statusCode: number;
   headers: Record<string, string | string[] | undefined>;
@@ -55,7 +85,7 @@ function httpGetWithHost(
         method: "GET",
         headers: {
           Host: hostHeader,
-          "Accept-Encoding": "identity",
+          "Accept-Encoding": acceptEncoding,
         },
       },
       (res) => {
@@ -441,8 +471,420 @@ try {
       historyMode: "ephemeral",
     });
 
+    // 9. Collaborative Workspace (Milestone 3): 'wasm-unsafe-eval' CSP, binary .wasm.gz streaming, manifests, & ERC-8244 rawAsset WASM decompression
+    const wsRes = await fetch(
+      `${baseUrl}/app/31337/${deployed.workspaceApp}/`
+    );
+    assert.equal(wsRes.status, 200);
+    const wsCsp = wsRes.headers.get("content-security-policy") || "";
+    assert(
+      wsCsp.includes("'wasm-unsafe-eval'"),
+      `Expected 'wasm-unsafe-eval' in Collaborative Workspace CSP, got: ${wsCsp}`
+    );
+    assert(
+      wsCsp.includes("connect-src 'self' wss: https:"),
+      `Expected transport/rpc connect-src in Collaborative Workspace CSP, got: ${wsCsp}`
+    );
+
+    const wsHtml = await wsRes.text();
+    const wsImMatch = wsHtml.match(
+      /<script type="importmap">([\s\S]*?)<\/script>/
+    );
+    assert(wsImMatch, "Missing importmap in Collaborative Workspace");
+    const wsImportmap = JSON.parse(wsImMatch[1]);
+    assert.equal(
+      wsImportmap.imports["@automerge/automerge/slim"],
+      "./vendor/automerge@2.js"
+    );
+    assert.equal(
+      wsImportmap.imports["@moduleth/automerge"],
+      "./modules/official/automerge@1.js"
+    );
+    assert.equal(
+      wsImportmap.imports["@moduleth/whiteboard"],
+      "./modules/official/whiteboard@1.js"
+    );
+    assert.equal(
+      wsImportmap.imports["@moduleth/rpc"],
+      "./modules/official/rpc@1.js"
+    );
+    assert.equal(
+      wsImportmap.imports["@moduleth/board"],
+      "./modules/official/board@1.js"
+    );
+
+    const wsBootMatch = wsHtml.match(
+      /<script id="moduleth-boot" type="application\/json">([\s\S]*?)<\/script>/
+    );
+    assert(wsBootMatch);
+    const wsBoot = JSON.parse(wsBootMatch[1]);
+    assert.equal(wsBoot.modules.length, 7);
+    const wsBoardEntry = wsBoot.modules.find(
+      (m: { name: string }) => m.name === "official/board"
+    );
+    assert(wsBoardEntry);
+    assert.equal(
+      wsBoardEntry.extension.toLowerCase(),
+      deployed.boardExtension.toLowerCase()
+    );
+
+    // Binary .wasm.gz streaming check (both compressed gzip passthrough & gateway gunzip to raw .wasm)
+    const diskWasmRaw = readFileSync(
+      resolve(rootDir, "packages/modules/dist/automerge.wasm")
+    );
+    const diskWasmGz = readFileSync(
+      resolve(rootDir, "packages/modules/dist/automerge.wasm.gz")
+    );
+    const wsSubHost = `${deployed.workspaceApp.toLowerCase()}.31337.localhost:${addrInfo.port}`;
+
+    const wasmGzSub = await httpGetWithHost(
+      addrInfo.port,
+      wsSubHost,
+      "/vendor/automerge@2.wasm",
+      "gzip"
+    );
+    assert.equal(wasmGzSub.statusCode, 200);
+    assert.equal(wasmGzSub.headers["content-type"], "application/wasm");
+    assert.equal(wasmGzSub.headers["content-encoding"], "gzip");
+    assert.equal(wasmGzSub.body.equals(diskWasmGz), true);
+
+    const wasmIdentitySub = await httpGetWithHost(
+      addrInfo.port,
+      wsSubHost,
+      "/vendor/automerge@2.wasm",
+      "identity"
+    );
+    assert.equal(wasmIdentitySub.statusCode, 200);
+    assert.equal(wasmIdentitySub.headers["content-type"], "application/wasm");
+    assert.equal(wasmIdentitySub.headers["content-encoding"], undefined);
+    // Verify WebAssembly binary magic header: 0x00 0x61 0x73 0x6d ("\0asm")
+    assert.deepEqual(
+      Array.from(wasmIdentitySub.body.subarray(0, 4)),
+      [0x00, 0x61, 0x73, 0x6d]
+    );
+    assert.equal(wasmIdentitySub.body.equals(diskWasmRaw), true);
+
+    // Verify all Milestone 3 module manifests served from EthFS
+    for (const slug of ["automerge", "whiteboard", "rpc", "board"]) {
+      const mRes = await fetch(
+        `${baseUrl}/app/31337/${deployed.workspaceApp}/manifests/official/${slug}.json`
+      );
+      assert.equal(mRes.status, 200, `Expected 200 for ${slug} manifest`);
+      const mJson = await mRes.json();
+      assert.equal(mJson.id, `official/${slug}`);
+    }
+
+    // Verify ERC-8244 standalone html() + multi-chunk rawAsset("vendor/automerge@2.wasm") decompression
+    const wsStandaloneHtml = await (
+      await fetch(`${baseUrl}/standalone/31337/${deployed.workspaceApp}.html`)
+    ).text();
+    const wsBundleMatch = wsStandaloneHtml.match(
+      /<script id="moduleth-bundle-map" type="application\/json">([\s\S]*?)<\/script>/
+    );
+    assert(wsBundleMatch);
+    const wsBundleMap = JSON.parse(wsBundleMatch[1]);
+    assert(
+      wsBundleMap.csp.startsWith(
+        "script-src blob: 'wasm-unsafe-eval'; connect-src blob: wss: https:"
+      ),
+      `Expected wasm-unsafe-eval + blob: connect-src in standalone workspace CSP, got: ${wsBundleMap.csp}`
+    );
+
+    const wasmAssetEntry = wsBundleMap.assets.find(
+      (a: { path: string }) => a.path === "vendor/automerge@2.wasm"
+    );
+    assert(
+      wasmAssetEntry &&
+        wasmAssetEntry.type === "application/wasm" &&
+        wasmAssetEntry.gz === true
+    );
+
+    const onChainWasmGzHex = (await pub.readContract({
+      address: deployed.workspaceApp,
+      abi: modulethAppAbi,
+      functionName: "rawAsset",
+      args: ["vendor/automerge@2.wasm"],
+    })) as Hex;
+    const onChainWasmGzBytes = Buffer.from(onChainWasmGzHex.slice(2), "hex");
+    assert.equal(onChainWasmGzBytes.equals(diskWasmGz), true);
+
+    const decompressedWasmBuf = await new Response(
+      new Blob([onChainWasmGzBytes])
+        .stream()
+        .pipeThrough(new DecompressionStream("gzip"))
+    ).arrayBuffer();
+    const decompressedWasm = new Uint8Array(decompressedWasmBuf);
+    assert.equal(Buffer.from(decompressedWasm).equals(diskWasmRaw), true);
+
+    // 10. Live Automerge WASM CRDT sync using the exact WASM binary fetched & decompressed from EthFS rawAsset()
+    {
+      const peerListeners = new Map<
+        string,
+        Set<(d: DataPayload, from: string) => void>
+      >();
+      function makePairTransport(
+        selfId: string,
+        otherId: string
+      ): TransportService {
+        const mySet = new Set<(d: DataPayload, from: string) => void>();
+        peerListeners.set(selfId, mySet);
+        const st: TransportStatus = {
+          state: "ready",
+          roomId: `moduleth:31337:${deployed.workspaceApp.toLowerCase()}`,
+          selfPeerId: selfId,
+          peerIds: [otherId],
+          relays: [],
+          openRelayCount: 1,
+          relaySource: "default",
+          relayOnly: false,
+          hasTurn: false,
+          turnSourceSummary: "test",
+        };
+        return {
+          roomId: st.roomId,
+          getSelfPeerId: () => selfId,
+          getPeers: () => [otherId],
+          getStatus: () => st,
+          getRoom: () => null,
+          getLocalSettings: () => ({ customRelays: [], turnServers: [] }),
+          async updateLocalSettings() {},
+          async resetLocalSettings() {},
+          async enterRoom() {},
+          async leaveRoom() {},
+          openGateModal() {},
+          async reconnect() {},
+          onStatusChange: (cb) => {
+            cb(st);
+            return () => {};
+          },
+          onPeerJoin: () => () => {},
+          onPeerLeave: () => () => {},
+          createChannel<T extends DataPayload = DataPayload>(
+            name: string
+          ): TransportChannel<T> {
+            return {
+              name,
+              async send(data: T) {
+                const targetSet = peerListeners.get(otherId);
+                if (!targetSet) return;
+                const copy =
+                  data instanceof Uint8Array
+                    ? (new Uint8Array(data) as unknown as DataPayload)
+                    : data;
+                for (const fn of targetSet) fn(copy, selfId);
+              },
+              onReceive(handler) {
+                const wrapped = (d: DataPayload, from: string) =>
+                  handler(d as T, from);
+                mySet.add(wrapped);
+                return () => mySet.delete(wrapped);
+              },
+            };
+          },
+        };
+      }
+
+      const crdt1 = createCrdtService({
+        transport: makePairTransport("p1", "p2"),
+        persistence: createMemoryCrdtPersistence(),
+        wasmInput: decompressedWasm,
+      });
+      const crdt2 = createCrdtService({
+        transport: makePairTransport("p2", "p1"),
+        persistence: createMemoryCrdtPersistence(),
+        wasmInput: decompressedWasm,
+      });
+      const doc1 = await crdt1.openDocument<WhiteboardDoc>("whiteboard", {
+        init: initWhiteboardDoc,
+      });
+      const doc2 = await crdt2.openDocument<WhiteboardDoc>("whiteboard", {
+        init: initWhiteboardDoc,
+      });
+      addStrokeToDoc(doc1, {
+        id: "spine-stroke-1",
+        kind: "pen",
+        color: "#5b8cff",
+        width: 4,
+        points: [12, 24, 96, 128],
+        authorKey: "owner",
+        authorLabel: "0xf39F…2266",
+      });
+      await doc1.syncNow("p2");
+      assert.equal(getOrderedStrokes(doc2.getDoc()).length, 1);
+      assert.equal(getOrderedStrokes(doc2.getDoc())[0].id, "spine-stroke-1");
+      crdt1.destroy();
+      crdt2.destroy();
+    }
+
+    // 11. Spawn an RPC + Board-only app (no transport, no WASM) & verify strict CAP_RPC CSP rule
+    const rpcId = await pub.readContract({
+      address: deployed.registry,
+      abi: moduleRegistryAbi,
+      functionName: "computeModuleId",
+      args: ["official", "rpc"],
+    });
+    const boardId = await pub.readContract({
+      address: deployed.registry,
+      abi: moduleRegistryAbi,
+      functionName: "computeModuleId",
+      args: ["official", "board"],
+    });
+
+    const rpcOnlySalt = ("0x" + "04".repeat(32)) as Hex;
+    const rpcOnlyApp = await pub.readContract({
+      address: deployed.factory,
+      abi: modulethFactoryAbi,
+      functionName: "predictAppAddress",
+      args: [ownerAccount.address, rpcOnlySalt],
+    });
+    const spawnRpcAppHash = await wallet.writeContract({
+      address: deployed.factory,
+      abi: modulethFactoryAbi,
+      functionName: "createCustomApp",
+      args: [
+        "RPC Bulletin Archive",
+        [
+          { moduleId: coreId, version: 1 },
+          { moduleId: rpcId, version: 1 },
+          { moduleId: boardId, version: 1 },
+        ],
+        [
+          {
+            moduleId: boardId,
+            configJson: JSON.stringify({ postingPolicy: "owner-only" }),
+            extensionData: deriveExtensionCalldata(
+              "official/board",
+              JSON.stringify({ postingPolicy: "owner-only" })
+            ) as Hex,
+          },
+        ],
+        rpcOnlySalt,
+        false,
+      ],
+    });
+    await pub.waitForTransactionReceipt({ hash: spawnRpcAppHash });
+
+    const rpcAppRes = await fetch(`${baseUrl}/app/31337/${rpcOnlyApp}/`);
+    assert.equal(rpcAppRes.status, 200);
+    const rpcAppCsp = rpcAppRes.headers.get("content-security-policy") || "";
+    assert(
+      rpcAppCsp.includes(
+        "connect-src 'self' https: http://127.0.0.1:* http://localhost:*;"
+      ),
+      `Expected CAP_RPC connect-src (https + localhost HTTP, no wss:), got: ${rpcAppCsp}`
+    );
+    assert(
+      !rpcAppCsp.includes("wss:"),
+      "CAP_RPC-only app must not enable wss: WebSockets"
+    );
+    assert(
+      !rpcAppCsp.includes("'wasm-unsafe-eval'"),
+      "CAP_RPC-only app must not enable wasm-unsafe-eval"
+    );
+
+    const rpcStandaloneHtml = await (
+      await fetch(`${baseUrl}/standalone/31337/${rpcOnlyApp}.html`)
+    ).text();
+    assert(
+      rpcStandaloneHtml.includes(
+        "script-src blob:; connect-src https: http://127.0.0.1:* http://localhost:*"
+      ),
+      "Expected CAP_RPC connect-src in standalone ERC-8244 HTML"
+    );
+
+    // 12. Zero-wallet guest BoardExtension reads via official/rpc failover + OwnerOnly -> Anyone posting flow
+    const guestRpc = createRpcService({
+      chainId: 31337,
+      defaultPools: {
+        // First endpoint intentionally unreachable to prove automatic failover to live Anvil RPC!
+        31337: ["http://127.0.0.1:19999", rpcUrl],
+      },
+    });
+
+    const initBoardHex = await guestRpc.ethCall({
+      to: deployed.boardExtension,
+      data: encodeBoards(deployed.workspaceApp),
+    });
+    assert.deepEqual(decodeBoardsResult(initBoardHex), {
+      installed: true,
+      policy: "owner-only",
+    });
+
+    const initCountHex = await guestRpc.ethCall({
+      to: deployed.boardExtension,
+      data: encodePostCount(deployed.workspaceApp),
+    });
+    assert.equal(decodePostCountResult(initCountHex), 1);
+
+    const initPostsHex = await guestRpc.ethCall({
+      to: deployed.boardExtension,
+      data: encodeGetPosts(deployed.workspaceApp, 0, 25),
+    });
+    const initPosts = decodeGetPostsResult(initPostsHex);
+    assert.equal(initPosts.length, 1);
+    assert.equal(initPosts[0].pinned, true);
+    assert(initPosts[0].content.includes("Collaborative Workspace"));
+
+    // Second Anvil account blocked while OwnerOnly, then permitted once owner switches postingPolicy -> "anyone"
+    const secondAnvilAccount = privateKeyToAccount(
+      "0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d"
+    );
+    const secondWallet = createWalletClient({
+      account: secondAnvilAccount,
+      chain: anvil,
+      transport,
+    });
+
+    await assert.rejects(() =>
+      pub.simulateContract({
+        address: deployed.boardExtension,
+        abi: boardExtensionAbi,
+        functionName: "createPost",
+        account: secondAnvilAccount,
+        args: [deployed.workspaceApp, "Unauthorized while owner-only", false],
+      })
+    );
+
+    const switchAnyoneJson = JSON.stringify({ postingPolicy: "anyone" });
+    const switchAnyoneTx = await wallet.sendTransaction({
+      to: deployed.workspaceApp,
+      data: encodeSetModuleConfig(
+        boardId,
+        switchAnyoneJson,
+        deriveExtensionCalldata("official/board", switchAnyoneJson)
+      ) as Hex,
+    });
+    await pub.waitForTransactionReceipt({ hash: switchAnyoneTx });
+
+    const communityPostTx = await secondWallet.sendTransaction({
+      to: deployed.boardExtension,
+      data: encodeCreatePost(
+        deployed.workspaceApp,
+        "Community reply from second wallet!",
+        true // non-owner pin request must be ignored on-chain (finalPinned == false)
+      ) as Hex,
+    });
+    await pub.waitForTransactionReceipt({ hash: communityPostTx });
+
+    const updatedPostsHex = await guestRpc.ethCall({
+      to: deployed.boardExtension,
+      data: encodeGetPosts(deployed.workspaceApp, 0, 25),
+    });
+    const sortedBoard = sortBoardPosts(decodeGetPostsResult(updatedPostsHex));
+    assert.equal(sortedBoard.length, 2);
+    assert.equal(sortedBoard[0].pinned, true);
+    assert.equal(sortedBoard[1].pinned, false);
+    assert.equal(
+      sortedBoard[1].author.toLowerCase(),
+      secondAnvilAccount.address.toLowerCase()
+    );
+    assert.equal(
+      sortedBoard[1].content,
+      "Community reply from second wallet!"
+    );
+
     console.log(
-      "[verify:spine] End-to-end Milestone 2 (Anvil -> EthFS -> Trystero/Chat/Admin -> Subdomain/CSP/ERC-8244/RenounceFreeze) PASSED!"
+      "[verify:spine] End-to-end Milestone 3 (Anvil -> EthFS JS/WASM -> Trystero/Chat/Admin/Automerge/Whiteboard/RPC/Board -> Subdomain/CSP/ERC-8244) PASSED!"
     );
   } finally {
     server.close();

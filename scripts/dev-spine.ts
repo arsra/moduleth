@@ -61,8 +61,9 @@ server.listen(gatewayPort, "127.0.0.1", () => {
   console.log("\n============================================================");
   console.log(`Moduleth Spine Ready!`);
   console.log(`  Companion Home : http://127.0.0.1:${gatewayPort}/`);
-  console.log(`  Spawned App    : http://127.0.0.1:${gatewayPort}/app/31337/${deployed.sampleApp}/`);
-  console.log(`  Native Web3 URL: web3://${deployed.sampleApp}:31337/`);
+  console.log(`  Standard Space : http://127.0.0.1:${gatewayPort}/app/31337/${deployed.sampleApp}/`);
+  console.log(`  Collab Space   : http://127.0.0.1:${gatewayPort}/app/31337/${deployed.workspaceApp}/`);
+  console.log(`  Native Web3 URL: web3://${deployed.workspaceApp}:31337/`);
   console.log("============================================================\n");
 });
 

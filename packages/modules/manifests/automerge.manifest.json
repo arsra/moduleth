@@ -1,0 +1,18 @@
+{
+  "id": "official/automerge",
+  "version": 1,
+  "label": "Automerge CRDT Sync",
+  "description": "Shared WebAssembly Automerge CRDT binary sync service over Trystero WebRTC with per-origin IndexedDB snapshots.",
+  "configSchema": {
+    "type": "object",
+    "properties": {
+      "persistence": {
+        "type": "string",
+        "enum": ["indexeddb", "memory"],
+        "default": "indexeddb",
+        "title": "CRDT Snapshot Persistence",
+        "description": "indexeddb persists compact Automerge binary snapshots in the app's isolated origin; memory keeps CRDT documents strictly in RAM."
+      }
+    }
+  }
+}

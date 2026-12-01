@@ -1,0 +1,639 @@
+import * as Automerge from "@automerge/automerge/slim";
+import type { AppContext, CleanupFn, ModuleDefinition } from "@moduleth/core";
+import type {
+  AutomergeConfig,
+  CrdtChangeSource,
+  CrdtDocHandle,
+  CrdtDocSyncStatus,
+  CrdtPersistenceAdapter,
+  CrdtService,
+  CrdtServiceStatus,
+  OpenCrdtDocumentOptions,
+  TransportService,
+} from "./types.ts";
+
+export const AUTOMERGE_WASM_ROUTE = "vendor/automerge@2.wasm";
+export const AUTOMERGE_WASM_GATEWAY_URL = `./${AUTOMERGE_WASM_ROUTE}`;
+
+const GENESIS_ACTOR_ID = "00000000000000000000000000000000";
+const SYNC_CHANNEL_NAME = "am-sync";
+const OP_SYNC = 0x01;
+const OP_HELLO = 0x02;
+
+const textEncoder = new TextEncoder();
+const textDecoder = new TextDecoder();
+
+export interface ModulethBlobWindow {
+  __MODULETH_BLOB_ASSETS__?: Record<string, string>;
+}
+
+/**
+ * Resolves the Automerge WASM URL for both serving modes:
+ * - Standalone ERC-8244 `html()` mode: `window.__MODULETH_BLOB_ASSETS__["vendor/automerge@2.wasm"]`
+ * - ERC-5219 Gateway mode (subdomain or path): relative `./vendor/automerge@2.wasm`
+ */
+export function resolveAutomergeWasmUrl(win?: ModulethBlobWindow): string {
+  const target =
+    win ??
+    (typeof window !== "undefined"
+      ? (window as unknown as ModulethBlobWindow)
+      : undefined);
+  const blobUrl = target?.__MODULETH_BLOB_ASSETS__?.[AUTOMERGE_WASM_ROUTE];
+  if (typeof blobUrl === "string" && blobUrl.length > 0) {
+    return blobUrl;
+  }
+  return AUTOMERGE_WASM_GATEWAY_URL;
+}
+
+let wasmInitPromise: Promise<void> | null = null;
+
+export async function ensureAutomergeWasm(
+  wasmInput?: string | Uint8Array
+): Promise<void> {
+  if (Automerge.isWasmInitialized()) return;
+  if (!wasmInitPromise) {
+    const source = wasmInput ?? resolveAutomergeWasmUrl();
+    wasmInitPromise = Automerge.initializeWasm(source).catch((err) => {
+      wasmInitPromise = null;
+      throw err;
+    });
+  }
+  await wasmInitPromise;
+}
+
+export type DecodedCrdtFrame =
+  | { type: "sync"; docId: string; payload: Uint8Array }
+  | { type: "hello"; docId: string };
+
+export function normalizeBinaryPayload(raw: unknown): Uint8Array | null {
+  if (raw instanceof Uint8Array) return raw;
+  if (raw instanceof ArrayBuffer) return new Uint8Array(raw);
+  if (ArrayBuffer.isView(raw)) {
+    return new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength);
+  }
+  return null;
+}
+
+export function encodeCrdtSyncFrame(
+  docId: string,
+  syncMessage: Uint8Array
+): Uint8Array {
+  const idBytes = textEncoder.encode(docId);
+  if (idBytes.length === 0 || idBytes.length > 200) {
+    throw new Error(`Invalid CRDT docId length: ${docId}`);
+  }
+  const out = new Uint8Array(2 + idBytes.length + syncMessage.byteLength);
+  out[0] = OP_SYNC;
+  out[1] = idBytes.length;
+  out.set(idBytes, 2);
+  out.set(syncMessage, 2 + idBytes.length);
+  return out;
+}
+
+export function encodeCrdtHelloFrame(docId: string): Uint8Array {
+  const idBytes = textEncoder.encode(docId);
+  if (idBytes.length === 0 || idBytes.length > 200) {
+    throw new Error(`Invalid CRDT docId length: ${docId}`);
+  }
+  const out = new Uint8Array(2 + idBytes.length);
+  out[0] = OP_HELLO;
+  out[1] = idBytes.length;
+  out.set(idBytes, 2);
+  return out;
+}
+
+export function decodeCrdtFrame(raw: unknown): DecodedCrdtFrame | null {
+  const bytes = normalizeBinaryPayload(raw);
+  if (!bytes || bytes.byteLength < 3) return null;
+  const op = bytes[0];
+  const idLen = bytes[1];
+  if (idLen === 0 || bytes.byteLength < 2 + idLen) return null;
+  const docId = textDecoder.decode(bytes.subarray(2, 2 + idLen));
+  if (op === OP_HELLO) {
+    return { type: "hello", docId };
+  }
+  if (op === OP_SYNC) {
+    const payload = bytes.subarray(2 + idLen);
+    if (payload.byteLength === 0) return null;
+    return { type: "sync", docId, payload };
+  }
+  return null;
+}
+
+export function createMemoryCrdtPersistence(): CrdtPersistenceAdapter {
+  const map = new Map<string, Uint8Array>();
+  return {
+    async load(docId) {
+      const found = map.get(docId);
+      return found ? new Uint8Array(found) : null;
+    },
+    async save(docId, binary) {
+      map.set(docId, new Uint8Array(binary));
+    },
+    async clear(docId) {
+      map.delete(docId);
+    },
+  };
+}
+
+export function createIndexedDbCrdtPersistence(
+  dbName: string
+): CrdtPersistenceAdapter {
+  const storeName = "snapshots";
+
+  function openDb(): Promise<IDBDatabase | null> {
+    if (typeof indexedDB === "undefined") return Promise.resolve(null);
+    return new Promise((resolve) => {
+      try {
+        const req = indexedDB.open(dbName, 1);
+        req.onupgradeneeded = () => {
+          const db = req.result;
+          if (!db.objectStoreNames.contains(storeName)) {
+            db.createObjectStore(storeName, { keyPath: "docId" });
+          }
+        };
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => resolve(null);
+      } catch {
+        resolve(null);
+      }
+    });
+  }
+
+  return {
+    async load(docId) {
+      const db = await openDb();
+      if (!db) return null;
+      return new Promise((resolve) => {
+        try {
+          const tx = db.transaction(storeName, "readonly");
+          const req = tx.objectStore(storeName).get(docId);
+          req.onsuccess = () => {
+            const row = req.result as
+              | { docId: string; binary: Uint8Array | ArrayBuffer }
+              | undefined;
+            db.close();
+            resolve(row ? normalizeBinaryPayload(row.binary) : null);
+          };
+          req.onerror = () => {
+            db.close();
+            resolve(null);
+          };
+        } catch {
+          db.close();
+          resolve(null);
+        }
+      });
+    },
+    async save(docId, binary) {
+      const db = await openDb();
+      if (!db) return;
+      const copy = new Uint8Array(binary);
+      return new Promise((resolve) => {
+        try {
+          const tx = db.transaction(storeName, "readwrite");
+          tx.objectStore(storeName).put({
+            docId,
+            binary: copy,
+            updatedAt: Date.now(),
+          });
+          tx.oncomplete = () => {
+            db.close();
+            resolve();
+          };
+          tx.onerror = () => {
+            db.close();
+            resolve();
+          };
+        } catch {
+          db.close();
+          resolve();
+        }
+      });
+    },
+    async clear(docId) {
+      const db = await openDb();
+      if (!db) return;
+      return new Promise((resolve) => {
+        try {
+          const tx = db.transaction(storeName, "readwrite");
+          tx.objectStore(storeName).delete(docId);
+          tx.oncomplete = () => {
+            db.close();
+            resolve();
+          };
+          tx.onerror = () => {
+            db.close();
+            resolve();
+          };
+        } catch {
+          db.close();
+          resolve();
+        }
+      });
+    },
+  };
+}
+
+function headsEqual(a: string[], b: string[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+interface InternalDocRecord {
+  docId: string;
+  handle: CrdtDocHandle<Record<string, unknown>>;
+  onSyncFrame: (payload: Uint8Array, peerId: string) => Promise<void>;
+  onHelloFrame: (peerId: string) => Promise<void>;
+  onPeerJoin: (peerId: string) => Promise<void>;
+  onPeerLeave: (peerId: string) => void;
+  onTransportReady: () => Promise<void>;
+  destroyInternal: () => void;
+}
+
+export function createCrdtService(opts: {
+  transport: TransportService;
+  config?: AutomergeConfig;
+  persistence?: CrdtPersistenceAdapter;
+  dbKey?: string;
+  wasmInput?: string | Uint8Array;
+}): CrdtService {
+  const persistenceMode: "indexeddb" | "memory" =
+    opts.config?.persistence === "memory" ? "memory" : "indexeddb";
+
+  const defaultPersistence: CrdtPersistenceAdapter =
+    opts.persistence ??
+    (persistenceMode === "memory"
+      ? createMemoryCrdtPersistence()
+      : createIndexedDbCrdtPersistence(
+          opts.dbKey || `moduleth-crdt:${opts.transport.roomId}`
+        ));
+
+  const openDocs = new Map<string, InternalDocRecord>();
+  const pendingDocs = new Map<
+    string,
+    Promise<CrdtDocHandle<Record<string, unknown>>>
+  >();
+  const statusListeners = new Set<(st: CrdtServiceStatus) => void>();
+  const cleanups: CleanupFn[] = [];
+  let wasmReady = Automerge.isWasmInitialized();
+  let lastError: string | undefined;
+
+  function buildStatus(): CrdtServiceStatus {
+    return {
+      wasmReady,
+      openDocIds: Array.from(openDocs.keys()),
+      connectedPeers: opts.transport.getPeers().length,
+      persistenceMode,
+      ...(lastError ? { lastError } : {}),
+    };
+  }
+
+  function emitStatus() {
+    const st = buildStatus();
+    for (const cb of statusListeners) {
+      try {
+        cb(st);
+      } catch {}
+    }
+  }
+
+  const syncChannel = opts.transport.createChannel<Uint8Array>(SYNC_CHANNEL_NAME);
+
+  cleanups.push(
+    syncChannel.onReceive((rawFrame, peerId) => {
+      const frame = decodeCrdtFrame(rawFrame);
+      if (!frame) return;
+      const rec = openDocs.get(frame.docId);
+      if (!rec) return;
+      if (frame.type === "hello") {
+        void rec.onHelloFrame(peerId);
+      } else {
+        void rec.onSyncFrame(frame.payload, peerId);
+      }
+    }),
+    opts.transport.onPeerJoin((peerId) => {
+      emitStatus();
+      for (const rec of openDocs.values()) {
+        void rec.onPeerJoin(peerId);
+      }
+    }),
+    opts.transport.onPeerLeave((peerId) => {
+      emitStatus();
+      for (const rec of openDocs.values()) {
+        rec.onPeerLeave(peerId);
+      }
+    }),
+    opts.transport.onStatusChange((st) => {
+      emitStatus();
+      if (st.state === "ready") {
+        for (const rec of openDocs.values()) {
+          void rec.onTransportReady();
+        }
+      }
+    })
+  );
+
+  async function ensureReady(): Promise<void> {
+    try {
+      await ensureAutomergeWasm(opts.wasmInput);
+      wasmReady = true;
+      lastError = undefined;
+      emitStatus();
+    } catch (err) {
+      lastError = (err as Error).message;
+      emitStatus();
+      throw err;
+    }
+  }
+
+  async function createDocRecord<T extends Record<string, unknown>>(
+    docId: string,
+    docOpts?: OpenCrdtDocumentOptions<T>
+  ): Promise<CrdtDocHandle<T>> {
+    await ensureReady();
+
+    const docPersistence =
+      docOpts?.persistence === "memory"
+        ? createMemoryCrdtPersistence()
+        : defaultPersistence;
+
+    // Deterministic actor-0 genesis commit so nested maps/lists share identical OpIds across all peers
+    let baseDoc = Automerge.init<T>({ actor: GENESIS_ACTOR_ID });
+    if (docOpts?.init) {
+      baseDoc = Automerge.change(
+        baseDoc,
+        { time: 0, message: "genesis" },
+        docOpts.init
+      );
+    }
+    let doc: Automerge.Doc<T> = Automerge.clone<T>(baseDoc);
+
+    let persistedBytes = 0;
+    let lastUpdatedAt: number | null = null;
+    const savedBytes = await docPersistence.load(docId);
+    if (savedBytes && savedBytes.byteLength > 0) {
+      try {
+        const loaded = Automerge.load<T>(savedBytes);
+        doc = Automerge.merge(doc, loaded);
+        persistedBytes = savedBytes.byteLength;
+        lastUpdatedAt = Date.now();
+      } catch (err) {
+        console.warn(`[automerge:${docId}] Ignored invalid snapshot:`, err);
+      }
+    }
+
+    const peerSyncStates = new Map<string, Automerge.SyncState>();
+    const syncedPeers = new Set<string>();
+    const subscribers = new Set<
+      (next: T, meta: { source: CrdtChangeSource }) => void
+    >();
+    let inFlightSave: Promise<void> = Promise.resolve();
+    let destroyed = false;
+
+    function notify(source: CrdtChangeSource) {
+      for (const fn of subscribers) {
+        try {
+          fn(doc, { source });
+        } catch {}
+      }
+    }
+
+    function persistSnapshot(): Promise<void> {
+      const bytes = Automerge.save(doc);
+      persistedBytes = bytes.byteLength;
+      lastUpdatedAt = Date.now();
+      inFlightSave = inFlightSave
+        .catch(() => {})
+        .then(() => docPersistence.save(docId, bytes));
+      return inFlightSave;
+    }
+
+    function getOrInitSyncState(peerId: string): Automerge.SyncState {
+      let st = peerSyncStates.get(peerId);
+      if (!st) {
+        st = Automerge.initSyncState();
+        peerSyncStates.set(peerId, st);
+      }
+      return st;
+    }
+
+    async function syncWithPeer(peerId: string): Promise<void> {
+      if (destroyed) return;
+      const prevState = getOrInitSyncState(peerId);
+      const [nextState, message] = Automerge.generateSyncMessage(doc, prevState);
+      peerSyncStates.set(peerId, nextState);
+      if (message) {
+        await syncChannel.send(encodeCrdtSyncFrame(docId, message), peerId);
+      } else {
+        syncedPeers.add(peerId);
+      }
+    }
+
+    async function syncWithAllPeers(): Promise<void> {
+      if (destroyed) return;
+      const peers = opts.transport.getPeers();
+      await Promise.all(peers.map((peerId) => syncWithPeer(peerId)));
+    }
+
+    async function announceAndSyncPeer(peerId: string): Promise<void> {
+      if (destroyed) return;
+      peerSyncStates.set(peerId, Automerge.initSyncState());
+      syncedPeers.delete(peerId);
+      await syncChannel.send(encodeCrdtHelloFrame(docId), peerId);
+      await syncWithPeer(peerId);
+    }
+
+    const handle: CrdtDocHandle<T> = {
+      docId,
+      getDoc: () => doc,
+      getHeads: () => Automerge.getHeads(doc),
+      change(mutator, message) {
+        const prevHeads = Automerge.getHeads(doc);
+        doc = message
+          ? Automerge.change(doc, message, mutator)
+          : Automerge.change(doc, mutator);
+        if (!headsEqual(prevHeads, Automerge.getHeads(doc))) {
+          syncedPeers.clear();
+          void persistSnapshot();
+          notify("local");
+          void syncWithAllPeers();
+        }
+        return doc;
+      },
+      subscribe(listener) {
+        subscribers.add(listener);
+        return () => subscribers.delete(listener);
+      },
+      getSyncStatus(): CrdtDocSyncStatus {
+        return {
+          docId,
+          peerCount: opts.transport.getPeers().length,
+          syncedPeerIds: Array.from(syncedPeers),
+          persistedBytes,
+          lastUpdatedAt,
+        };
+      },
+      async syncNow(targetPeerId?: string) {
+        if (targetPeerId) {
+          await announceAndSyncPeer(targetPeerId);
+        } else {
+          const peers = opts.transport.getPeers();
+          await Promise.all(peers.map((peerId) => announceAndSyncPeer(peerId)));
+        }
+      },
+      async flushPersistence() {
+        await inFlightSave;
+      },
+      async clearLocalSnapshot() {
+        persistedBytes = 0;
+        await docPersistence.clear(docId);
+      },
+      destroy() {
+        rec.destroyInternal();
+      },
+    };
+
+    const rec: InternalDocRecord = {
+      docId,
+      handle: handle as unknown as CrdtDocHandle<Record<string, unknown>>,
+      async onHelloFrame(peerId: string) {
+        if (destroyed) return;
+        peerSyncStates.set(peerId, Automerge.initSyncState());
+        syncedPeers.delete(peerId);
+        await syncWithPeer(peerId);
+      },
+      async onSyncFrame(payload: Uint8Array, peerId: string) {
+        if (destroyed) return;
+        const prevHeads = Automerge.getHeads(doc);
+        const prevState = getOrInitSyncState(peerId);
+        const [nextDoc, nextState] = Automerge.receiveSyncMessage(
+          doc,
+          prevState,
+          payload
+        );
+        doc = nextDoc;
+        peerSyncStates.set(peerId, nextState);
+        const changed = !headsEqual(prevHeads, Automerge.getHeads(doc));
+        if (changed) {
+          void persistSnapshot();
+          notify("remote");
+          // Forward newly merged remote changes to any other connected peers in the mesh
+          for (const otherPeer of opts.transport.getPeers()) {
+            if (otherPeer !== peerId) {
+              syncedPeers.delete(otherPeer);
+              void syncWithPeer(otherPeer);
+            }
+          }
+        }
+        await syncWithPeer(peerId);
+      },
+      async onPeerJoin(peerId: string) {
+        await announceAndSyncPeer(peerId);
+      },
+      onPeerLeave(peerId: string) {
+        peerSyncStates.delete(peerId);
+        syncedPeers.delete(peerId);
+      },
+      async onTransportReady() {
+        const peers = opts.transport.getPeers();
+        for (const peerId of peers) {
+          if (!peerSyncStates.has(peerId)) {
+            await announceAndSyncPeer(peerId);
+          } else {
+            await syncWithPeer(peerId);
+          }
+        }
+      },
+      destroyInternal() {
+        if (destroyed) return;
+        destroyed = true;
+        subscribers.clear();
+        peerSyncStates.clear();
+        syncedPeers.clear();
+        openDocs.delete(docId);
+        emitStatus();
+      },
+    };
+
+    openDocs.set(docId, rec);
+    emitStatus();
+
+    // Announce & sync immediately with any peers already connected in the room
+    const existingPeers = opts.transport.getPeers();
+    if (existingPeers.length > 0) {
+      void Promise.all(existingPeers.map((peerId) => announceAndSyncPeer(peerId)));
+    }
+
+    return handle;
+  }
+
+  return {
+    ensureReady,
+    async openDocument<T extends Record<string, unknown> = Record<string, unknown>>(
+      docId: string,
+      docOpts?: OpenCrdtDocumentOptions<T>
+    ): Promise<CrdtDocHandle<T>> {
+      const existing = openDocs.get(docId);
+      if (existing) {
+        return existing.handle as unknown as CrdtDocHandle<T>;
+      }
+      let pending = pendingDocs.get(docId);
+      if (!pending) {
+        pending = createDocRecord<T>(docId, docOpts).then(
+          (h) => h as unknown as CrdtDocHandle<Record<string, unknown>>
+        );
+        pendingDocs.set(docId, pending);
+        pending.finally(() => pendingDocs.delete(docId)).catch(() => {});
+      }
+      return (await pending) as unknown as CrdtDocHandle<T>;
+    },
+    getStatus: buildStatus,
+    onStatusChange(cb) {
+      statusListeners.add(cb);
+      cb(buildStatus());
+      return () => statusListeners.delete(cb);
+    },
+    destroy() {
+      for (const rec of Array.from(openDocs.values())) {
+        rec.destroyInternal();
+      }
+      for (const fn of cleanups) {
+        try {
+          fn();
+        } catch {}
+      }
+      cleanups.length = 0;
+      statusListeners.clear();
+    },
+  };
+}
+
+let activeCrdtService: CrdtService | null = null;
+
+const automergeModule: ModuleDefinition<AutomergeConfig> = {
+  id: "official/automerge",
+  async setup(ctx: AppContext<AutomergeConfig>) {
+    if (!activeCrdtService) {
+      const transport = await ctx.services.waitFor<TransportService>(
+        "transport",
+        10_000
+      );
+      activeCrdtService = createCrdtService({
+        transport,
+        config: ctx.config,
+        dbKey: `moduleth-crdt:${ctx.boot.chainId}:${ctx.boot.appAddress.toLowerCase()}`,
+      });
+      ctx.services.provide("crdt", activeCrdtService);
+      // Warm WASM compilation in the background so tab switches are instant
+      void activeCrdtService.ensureReady().catch((err) => {
+        console.error("[official/automerge] WASM init failed:", err);
+      });
+    }
+  },
+};
+
+export default automergeModule;

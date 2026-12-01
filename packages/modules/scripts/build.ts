@@ -1,44 +1,75 @@
 import { build } from "esbuild";
 import { copyFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { gzipSync } from "node:zlib";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
+const require = createRequire(import.meta.url);
 const distDir = resolve(__dirname, "../dist");
 const manifestsDir = resolve(__dirname, "../manifests");
 mkdirSync(distDir, { recursive: true });
 
-// 1. Build shared vendor `trystero/nostr` ESM chunk for EthFS deduplication
+function writeGzipAndLog(label: string, outPath: string) {
+  const raw = readFileSync(outPath);
+  const gz = gzipSync(raw, { level: 9 });
+  writeFileSync(`${outPath}.gz`, gz);
+  console.log(
+    `[modules build] ${label.padEnd(24)} raw=${String(raw.length).padStart(
+      7
+    )}B  gzip=${String(gz.length).padStart(6)}B`
+  );
+}
+
+// 1a. Build shared vendor `trystero/nostr` ESM chunk for EthFS deduplication
 const trysteroVendorEntry = resolve(distDir, "_trystero-nostr-entry.js");
 writeFileSync(trysteroVendorEntry, `export * from "trystero";\n`);
 
-const vendorOut = resolve(distDir, "trystero-nostr.js");
+const trysteroVendorOut = resolve(distDir, "trystero-nostr.js");
 await build({
   entryPoints: [trysteroVendorEntry],
-  outfile: vendorOut,
+  outfile: trysteroVendorOut,
   bundle: true,
   format: "esm",
   target: "es2022",
   minify: true,
 });
-{
-  const raw = readFileSync(vendorOut);
-  const gz = gzipSync(raw, { level: 9 });
-  writeFileSync(`${vendorOut}.gz`, gz);
-  console.log(
-    `[modules build] ${"trystero-nostr.js".padEnd(18)} raw=${String(
-      raw.length
-    ).padStart(6)}B  gzip=${String(gz.length).padStart(5)}B`
-  );
-}
+writeGzipAndLog("trystero-nostr.js", trysteroVendorOut);
 
-// 2. Build official feature & service modules (externalizing Preact, Kernel, and Trystero vendor chunk)
+// 1b. Build shared vendor `@automerge/automerge/slim` ESM + standalone `.wasm.gz` for EthFS deduplication
+const automergeVendorEntry = resolve(distDir, "_automerge-slim-entry.js");
+writeFileSync(
+  automergeVendorEntry,
+  `export * from "@automerge/automerge/slim";\n`
+);
+
+const automergeJsOut = resolve(distDir, "automerge-vendor.js");
+await build({
+  entryPoints: [automergeVendorEntry],
+  outfile: automergeJsOut,
+  bundle: true,
+  format: "esm",
+  target: "es2022",
+  minify: true,
+});
+writeGzipAndLog("automerge-vendor.js", automergeJsOut);
+
+const automergeWasmSrc = require.resolve("@automerge/automerge/automerge.wasm");
+const automergeWasmOut = resolve(distDir, "automerge.wasm");
+copyFileSync(automergeWasmSrc, automergeWasmOut);
+writeGzipAndLog("automerge.wasm", automergeWasmOut);
+
+// 2. Build official feature & service modules (externalizing Preact, Kernel, Trystero, and Automerge vendor chunks)
 const entries = [
   { name: "inspector", entry: "../src/inspector.tsx" },
   { name: "trystero", entry: "../src/trystero.tsx" },
   { name: "chat", entry: "../src/chat.tsx" },
   { name: "admin", entry: "../src/admin.tsx" },
+  { name: "automerge", entry: "../src/automerge.ts" },
+  { name: "whiteboard", entry: "../src/whiteboard.tsx" },
+  { name: "rpc", entry: "../src/rpc.tsx" },
+  { name: "board", entry: "../src/board.tsx" },
 ];
 
 for (const mod of entries) {
@@ -57,26 +88,29 @@ for (const mod of entries) {
       "@moduleth/core",
       "trystero",
       "trystero/nostr",
+      "@automerge/automerge",
+      "@automerge/automerge/slim",
     ],
   });
-
-  const raw = readFileSync(outPath);
-  const gz = gzipSync(raw, { level: 9 });
-  writeFileSync(`${outPath}.gz`, gz);
-  console.log(
-    `[modules build] ${`${mod.name}.js`.padEnd(18)} raw=${String(
-      raw.length
-    ).padStart(6)}B  gzip=${String(gz.length).padStart(5)}B`
-  );
+  writeGzipAndLog(`${mod.name}.js`, outPath);
 }
 
 // 3. Copy plain UTF-8 JSON module manifests to dist/ for EthFS upload
-for (const manifestFile of ["trystero.manifest.json", "chat.manifest.json"]) {
+for (const manifestFile of [
+  "trystero.manifest.json",
+  "chat.manifest.json",
+  "automerge.manifest.json",
+  "whiteboard.manifest.json",
+  "rpc.manifest.json",
+  "board.manifest.json",
+]) {
   const src = resolve(manifestsDir, manifestFile);
   const dst = resolve(distDir, manifestFile);
   copyFileSync(src, dst);
   const size = readFileSync(dst).length;
   console.log(
-    `[modules build] ${manifestFile.padEnd(18)} raw=${String(size).padStart(6)}B`
+    `[modules build] ${manifestFile.padEnd(24)} raw=${String(size).padStart(
+      7
+    )}B`
   );
 }

@@ -534,3 +534,126 @@ export const modulethAppAbi = [
     outputs: [],
   },
 ] as const;
+
+export const boardExtensionAbi = [
+  {
+    type: "function",
+    name: "onInstall",
+    stateMutability: "nonpayable",
+    inputs: [{ name: "initData", type: "bytes" }],
+    outputs: [],
+  },
+  {
+    type: "function",
+    name: "onConfigure",
+    stateMutability: "nonpayable",
+    inputs: [{ name: "configData", type: "bytes" }],
+    outputs: [],
+  },
+  {
+    type: "function",
+    name: "onUninstall",
+    stateMutability: "nonpayable",
+    inputs: [],
+    outputs: [],
+  },
+  {
+    type: "function",
+    name: "boards",
+    stateMutability: "view",
+    inputs: [{ name: "app", type: "address" }],
+    outputs: [
+      { name: "installed", type: "bool" },
+      { name: "policy", type: "uint8" },
+    ],
+  },
+  {
+    type: "function",
+    name: "postCount",
+    stateMutability: "view",
+    inputs: [{ name: "app", type: "address" }],
+    outputs: [{ name: "", type: "uint256" }],
+  },
+  {
+    type: "function",
+    name: "getPosts",
+    stateMutability: "view",
+    inputs: [
+      { name: "app", type: "address" },
+      { name: "offset", type: "uint256" },
+      { name: "limit", type: "uint256" },
+    ],
+    outputs: [
+      {
+        name: "out",
+        type: "tuple[]",
+        components: [
+          { name: "id", type: "uint256" },
+          { name: "author", type: "address" },
+          { name: "createdAt", type: "uint64" },
+          { name: "pinned", type: "bool" },
+          { name: "content", type: "string" },
+        ],
+      },
+    ],
+  },
+  {
+    type: "function",
+    name: "createPost",
+    stateMutability: "nonpayable",
+    inputs: [
+      { name: "app", type: "address" },
+      { name: "content", type: "string" },
+      { name: "pinned", type: "bool" },
+    ],
+    outputs: [{ name: "postId", type: "uint256" }],
+  },
+  {
+    type: "event",
+    name: "BoardConfigured",
+    inputs: [
+      { name: "app", type: "address", indexed: true },
+      { name: "policy", type: "uint8", indexed: false },
+    ],
+  },
+  {
+    type: "event",
+    name: "BoardUninstalled",
+    inputs: [{ name: "app", type: "address", indexed: true }],
+  },
+  {
+    type: "event",
+    name: "PostCreated",
+    inputs: [
+      { name: "app", type: "address", indexed: true },
+      { name: "postId", type: "uint256", indexed: true },
+      { name: "author", type: "address", indexed: true },
+      { name: "pinned", type: "bool", indexed: false },
+      { name: "content", type: "string", indexed: false },
+      { name: "createdAt", type: "uint64", indexed: false },
+    ],
+  },
+  {
+    type: "error",
+    name: "BoardNotInstalled",
+    inputs: [{ name: "app", type: "address" }],
+  },
+  {
+    type: "error",
+    name: "UnauthorizedPoster",
+    inputs: [
+      { name: "app", type: "address" },
+      { name: "caller", type: "address" },
+    ],
+  },
+  {
+    type: "error",
+    name: "EmptyPost",
+    inputs: [],
+  },
+  {
+    type: "error",
+    name: "PostTooLong",
+    inputs: [],
+  },
+] as const;

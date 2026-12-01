@@ -1,0 +1,32 @@
+{
+  "id": "official/rpc",
+  "version": 1,
+  "label": "JSON-RPC Failover Pool",
+  "description": "Zero-wallet JSON-RPC read service with round-robin public endpoint failover per chainId and local browser RPC overrides.",
+  "configSchema": {
+    "type": "object",
+    "properties": {
+      "rpcUrls": {
+        "type": "array",
+        "items": { "type": "string" },
+        "default": [],
+        "title": "Priority JSON-RPC URLs",
+        "description": "Optional owner-provided HTTPS or localhost JSON-RPC URLs tried ahead of the built-in public failover pool."
+      },
+      "timeoutMs": {
+        "type": "integer",
+        "minimum": 1000,
+        "maximum": 30000,
+        "default": 6000,
+        "title": "Per-Endpoint Timeout (ms)",
+        "description": "Timeout before failing over to the next JSON-RPC endpoint in the pool."
+      },
+      "showHeaderWidget": {
+        "type": "boolean",
+        "default": true,
+        "title": "Show Header RPC Selector",
+        "description": "Display a compact RPC health & custom override selector in the shell header."
+      }
+    }
+  }
+}

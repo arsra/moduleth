@@ -1,5 +1,15 @@
 import assert from "node:assert/strict";
-import { encodeFunctionData, encodeFunctionResult, getAddress, type Hex } from "viem";
+import { readFileSync } from "node:fs";
+import { dirname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import {
+  encodeAbiParameters,
+  encodeFunctionData,
+  encodeFunctionResult,
+  getAddress,
+  parseAbiParameters,
+  type Hex,
+} from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { shortAddress, type IdentityService, type SignedEnvelope } from "@moduleth/core";
 import {
@@ -7,6 +17,7 @@ import {
   recoverSessionDelegationSigner,
 } from "@moduleth/core/eth-crypto";
 import {
+  boardExtensionAbi,
   fileStoreAbi,
   moduleRegistryAbi,
   modulethAppAbi,
@@ -29,6 +40,7 @@ import {
   decodeModuleSummariesResult,
   decodeModuleVersionMetadata,
   decodeStringResult,
+  deriveExtensionCalldata,
   encodeFreeze,
   encodeGetModuleSummaries,
   encodeGetModuleVersion,
@@ -39,8 +51,48 @@ import {
   encodeSetTitle,
   encodeValidateComposition,
 } from "../src/admin-abi.ts";
+import {
+  AUTOMERGE_WASM_GATEWAY_URL,
+  AUTOMERGE_WASM_ROUTE,
+  createCrdtService,
+  createMemoryCrdtPersistence,
+  decodeCrdtFrame,
+  encodeCrdtHelloFrame,
+  encodeCrdtSyncFrame,
+  resolveAutomergeWasmUrl,
+} from "../src/automerge.ts";
+import {
+  addStrokeToDoc,
+  clearWhiteboardDoc,
+  eraseStrokeById,
+  getOrderedStrokes,
+  hitTestStroke,
+  initWhiteboardDoc,
+  undoLastAuthorStroke,
+  type WhiteboardDoc,
+} from "../src/whiteboard-model.ts";
+import {
+  DEFAULT_PUBLIC_RPC_POOLS,
+  RpcExecutionError,
+  createRpcService,
+  resolveRpcEndpointPool,
+  type RpcStorageLike,
+} from "../src/rpc-pool.ts";
+import {
+  decodeBoardsResult,
+  decodeGetPostsResult,
+  decodePostCountResult,
+  encodeBoardPolicyExtensionData,
+  encodeBoards,
+  encodeCreatePost,
+  encodeGetPosts,
+  encodePostCount,
+  sortBoardPosts,
+} from "../src/board-abi.ts";
 import type { DataPayload } from "trystero";
 import type { TransportChannel, TransportService, TransportStatus } from "../src/types.ts";
+
+const __dirname = dirname(fileURLToPath(import.meta.url));
 
 const enc = new TextEncoder();
 
@@ -190,67 +242,137 @@ async function createNodeTestIdentity(
   };
 }
 
+function cloneDataPayload(data: DataPayload): DataPayload {
+  if (data instanceof Uint8Array) {
+    return new Uint8Array(data);
+  }
+  if (data instanceof ArrayBuffer) {
+    return data.slice(0);
+  }
+  if (ArrayBuffer.isView(data)) {
+    return new Uint8Array(data.buffer, data.byteOffset, data.byteLength).slice();
+  }
+  return JSON.parse(JSON.stringify(data)) as DataPayload;
+}
+
 function createInMemoryMesh(roomId: string) {
   const peers = new Map<
     string,
     {
+      online: boolean;
       joinCbs: Set<(peerId: string) => void>;
+      leaveCbs: Set<(peerId: string) => void>;
+      statusCbs: Set<(st: TransportStatus) => void>;
       channels: Map<string, Set<(data: DataPayload, fromPeer: string) => void>>;
     }
   >();
 
-  function connectPeer(peerId: string): TransportService {
+  function activePeerIdsExcept(selfId: string): string[] {
+    const selfNode = peers.get(selfId);
+    if (!selfNode?.online) return [];
+    return Array.from(peers.entries())
+      .filter(([id, n]) => id !== selfId && n.online)
+      .map(([id]) => id);
+  }
+
+  function connectPeer(
+    peerId: string,
+    opts?: { startOnline?: boolean }
+  ): TransportService & { goOnline(): void; goOffline(): void } {
+    const startOnline = opts?.startOnline !== false;
     const node = {
+      online: startOnline,
       joinCbs: new Set<(id: string) => void>(),
+      leaveCbs: new Set<(id: string) => void>(),
+      statusCbs: new Set<(st: TransportStatus) => void>(),
       channels: new Map<string, Set<(data: DataPayload, from: string) => void>>(),
     };
-    const existingIds = Array.from(peers.keys());
+    const existingIds = Array.from(peers.entries())
+      .filter(([, n]) => n.online)
+      .map(([id]) => id);
     peers.set(peerId, node);
 
-    // Notify existing peers of the newcomer
-    for (const oldId of existingIds) {
-      const oldNode = peers.get(oldId)!;
-      for (const cb of oldNode.joinCbs) cb(peerId);
+    if (startOnline) {
+      for (const oldId of existingIds) {
+        const oldNode = peers.get(oldId)!;
+        for (const cb of oldNode.joinCbs) cb(peerId);
+      }
     }
 
-    const dummyStatus: TransportStatus = {
-      state: "ready",
-      roomId,
-      selfPeerId: peerId,
-      peerIds: existingIds,
-      relays: ["wss://relay.example.com"],
-      openRelayCount: 1,
-      relaySource: "default",
-      relayOnly: false,
-      hasTurn: false,
-      turnSourceSummary: "STUN only",
-    };
+    function buildStatus(): TransportStatus {
+      return {
+        state: node.online ? "ready" : "gated",
+        roomId,
+        selfPeerId: peerId,
+        peerIds: activePeerIdsExcept(peerId),
+        relays: ["wss://relay.example.com"],
+        openRelayCount: node.online ? 1 : 0,
+        relaySource: "default",
+        relayOnly: false,
+        hasTurn: false,
+        turnSourceSummary: "STUN only",
+      };
+    }
+
+    function goOnline() {
+      if (node.online) return;
+      node.online = true;
+      const others = activePeerIdsExcept(peerId);
+      for (const cb of node.statusCbs) cb(buildStatus());
+      for (const otherId of others) {
+        const otherNode = peers.get(otherId)!;
+        for (const cb of otherNode.joinCbs) cb(peerId);
+        for (const cb of node.joinCbs) cb(otherId);
+      }
+    }
+
+    function goOffline() {
+      if (!node.online) return;
+      const others = activePeerIdsExcept(peerId);
+      node.online = false;
+      for (const cb of node.statusCbs) cb(buildStatus());
+      for (const otherId of others) {
+        const otherNode = peers.get(otherId)!;
+        for (const cb of otherNode.leaveCbs) cb(peerId);
+        for (const cb of node.leaveCbs) cb(otherId);
+      }
+    }
 
     return {
       roomId,
+      goOnline,
+      goOffline,
       getSelfPeerId: () => peerId,
-      getPeers: () => Array.from(peers.keys()).filter((id) => id !== peerId),
-      getStatus: () => ({
-        ...dummyStatus,
-        peerIds: Array.from(peers.keys()).filter((id) => id !== peerId),
-      }),
+      getPeers: () => activePeerIdsExcept(peerId),
+      getStatus: buildStatus,
       getRoom: () => null,
       getLocalSettings: () => ({ customRelays: [], turnServers: [] }),
       async updateLocalSettings() {},
       async resetLocalSettings() {},
-      async enterRoom() {},
-      async leaveRoom() {},
+      async enterRoom() {
+        goOnline();
+      },
+      async leaveRoom() {
+        goOffline();
+      },
       openGateModal() {},
-      async reconnect() {},
+      async reconnect() {
+        goOffline();
+        goOnline();
+      },
       onStatusChange: (cb) => {
-        cb(dummyStatus);
-        return () => {};
+        node.statusCbs.add(cb);
+        cb(buildStatus());
+        return () => node.statusCbs.delete(cb);
       },
       onPeerJoin: (cb) => {
         node.joinCbs.add(cb);
         return () => node.joinCbs.delete(cb);
       },
-      onPeerLeave: () => () => {},
+      onPeerLeave: (cb) => {
+        node.leaveCbs.add(cb);
+        return () => node.leaveCbs.delete(cb);
+      },
       createChannel<T extends DataPayload = DataPayload>(
         name: string
       ): TransportChannel<T> {
@@ -262,17 +384,19 @@ function createInMemoryMesh(roomId: string) {
         return {
           name,
           async send(data: T, targetPeers?: string | string[]) {
+            if (!node.online) return;
             const targets = targetPeers
               ? Array.isArray(targetPeers)
                 ? targetPeers
                 : [targetPeers]
-              : Array.from(peers.keys()).filter((id) => id !== peerId);
+              : activePeerIdsExcept(peerId);
             for (const tid of targets) {
               if (tid === peerId) continue;
               const targetNode = peers.get(tid);
-              const targetListeners = targetNode?.channels.get(name);
+              if (!targetNode?.online) continue;
+              const targetListeners = targetNode.channels.get(name);
               if (targetListeners) {
-                const cloned = JSON.parse(JSON.stringify(data)) as DataPayload;
+                const cloned = cloneDataPayload(data);
                 for (const fn of targetListeners) {
                   fn(cloned, peerId);
                 }
@@ -460,7 +584,9 @@ const bobChat = createChatStore({
 });
 await bobChat.ready;
 await bobChat.requestSync("peer-alice");
-await new Promise((r) => setTimeout(r, 40));
+for (let i = 0; i < 40 && bobChat.getMessages().length < 10; i++) {
+  await new Promise((r) => setTimeout(r, 20));
+}
 
 assert.equal(bobChat.getMessages().length, 10);
 assert.equal(
@@ -694,6 +820,386 @@ assert.equal(decodedVer.manifestEthfsFile, "official/chat@1.manifest.json");
 assert.equal(decodedVer.kind, "tab");
 assert.equal(decodedVer.requires.length, 1);
 
+/*//////////////////////////////////////////////////////////////
+     4. AUTOMERGE WASM CRDT SYNC & COLLABORATIVE WHITEBOARD
+//////////////////////////////////////////////////////////////*/
+
+// Dual WASM URL resolution: gateway relative path vs ERC-8244 standalone blob map
+assert.equal(resolveAutomergeWasmUrl({}), AUTOMERGE_WASM_GATEWAY_URL);
+assert.equal(
+  resolveAutomergeWasmUrl({
+    __MODULETH_BLOB_ASSETS__: {
+      [AUTOMERGE_WASM_ROUTE]: "blob:null/erc8244-automerge-wasm",
+    },
+  }),
+  "blob:null/erc8244-automerge-wasm"
+);
+
+// Binary CRDT frame wire encoding/decoding (Uint8Array + ArrayBuffer)
+const rawSyncSample = new Uint8Array([0xaa, 0xbb, 0xcc, 0xdd]);
+const encodedSyncFrame = encodeCrdtSyncFrame("whiteboard", rawSyncSample);
+const decodedSync = decodeCrdtFrame(encodedSyncFrame.buffer);
+assert.equal(decodedSync?.type, "sync");
+assert.equal(decodedSync?.docId, "whiteboard");
+assert.deepEqual(
+  Array.from(decodedSync && decodedSync.type === "sync" ? decodedSync.payload : []),
+  [0xaa, 0xbb, 0xcc, 0xdd]
+);
+
+const decodedHello = decodeCrdtFrame(encodeCrdtHelloFrame("whiteboard"));
+assert.deepEqual(decodedHello, { type: "hello", docId: "whiteboard" });
+
+// Real Automerge WASM initialization + multi-peer whiteboard CRDT sync
+const wasmBytes = new Uint8Array(
+  readFileSync(resolve(__dirname, "../dist/automerge.wasm"))
+);
+const crdtMesh = createInMemoryMesh("moduleth:31337:whiteboard-crdt");
+const crdtPeerA = crdtMesh.connectPeer("wb-alice", { startOnline: false });
+const crdtPeerB = crdtMesh.connectPeer("wb-bob", { startOnline: false });
+
+const sharedAlicePersistence = createMemoryCrdtPersistence();
+const crdtAlice = createCrdtService({
+  transport: crdtPeerA,
+  persistence: sharedAlicePersistence,
+  wasmInput: wasmBytes,
+});
+const crdtBob = createCrdtService({
+  transport: crdtPeerB,
+  persistence: createMemoryCrdtPersistence(),
+  wasmInput: wasmBytes,
+});
+
+const wbAlice = await crdtAlice.openDocument<WhiteboardDoc>("whiteboard", {
+  init: initWhiteboardDoc,
+});
+const wbBob = await crdtBob.openDocument<WhiteboardDoc>("whiteboard", {
+  init: initWhiteboardDoc,
+});
+
+// Both Alice and Bob draw offline while gated (0 sockets open), then enter the P2P room
+const sAlice1 = addStrokeToDoc(wbAlice, {
+  id: "s-alice-1",
+  kind: "pen",
+  color: "#5b8cff",
+  width: 4,
+  points: [10, 10, 10.4, 10.3, 40, 50, 80, 90],
+  authorKey: "pub-alice",
+  authorLabel: "0xf39F…2266",
+  createdAt: 1000,
+});
+addStrokeToDoc(wbBob, {
+  id: "s-bob-1",
+  kind: "rect",
+  color: "#4ade80",
+  width: 6,
+  points: [100, 100, 220, 180],
+  authorKey: "pub-bob",
+  authorLabel: "guest:bob",
+  createdAt: 1005,
+});
+
+// Connect both peers -> deterministic genesis + binary sync merges BOTH offline strokes cleanly!
+crdtPeerA.goOnline();
+crdtPeerB.goOnline();
+await new Promise((r) => setTimeout(r, 60));
+
+assert.deepEqual(
+  getOrderedStrokes(wbAlice.getDoc()).map((s) => s.id),
+  ["s-alice-1", "s-bob-1"]
+);
+assert.deepEqual(
+  getOrderedStrokes(wbBob.getDoc()).map((s) => s.id),
+  ["s-alice-1", "s-bob-1"]
+);
+
+//Alice adds a second stroke; per-author Undo removes ONLY Alice's newest stroke (keeping Bob's rect!)
+addStrokeToDoc(wbAlice, {
+  id: "s-alice-2",
+  kind: "ellipse",
+  color: "#f59e0b",
+  width: 8,
+  points: [20, 20, 60, 60],
+  authorKey: "pub-alice",
+  authorLabel: "0xf39F…2266",
+  createdAt: 1010,
+});
+await new Promise((r) => setTimeout(r, 40));
+assert.equal(getOrderedStrokes(wbBob.getDoc()).length, 3);
+
+const undoneId = undoLastAuthorStroke(wbAlice, "pub-alice");
+assert.equal(undoneId, "s-alice-2");
+await new Promise((r) => setTimeout(r, 40));
+assert.deepEqual(
+  getOrderedStrokes(wbBob.getDoc()).map((s) => s.id),
+  ["s-alice-1", "s-bob-1"]
+);
+
+// Hit-test & erase check
+assert.equal(hitTestStroke(sAlice1, 40, 50), true);
+assert.equal(hitTestStroke(sAlice1, 500, 500), false);
+assert.equal(eraseStrokeById(wbBob, "s-alice-1"), true);
+await new Promise((r) => setTimeout(r, 40));
+assert.deepEqual(
+  getOrderedStrokes(wbAlice.getDoc()).map((s) => s.id),
+  ["s-bob-1"]
+);
+
+// Disconnect Bob, draw while disconnected, reconnect -> syncs cleanly
+crdtPeerB.goOffline();
+addStrokeToDoc(wbBob, {
+  id: "s-bob-offline",
+  kind: "line",
+  color: "#ff6b6b",
+  width: 2,
+  points: [0, 0, 300, 300],
+  authorKey: "pub-bob",
+  authorLabel: "guest:bob",
+  createdAt: 1020,
+});
+assert.equal(getOrderedStrokes(wbAlice.getDoc()).length, 1);
+crdtPeerB.goOnline();
+await new Promise((r) => setTimeout(r, 60));
+assert.deepEqual(
+  getOrderedStrokes(wbAlice.getDoc()).map((s) => s.id),
+  ["s-bob-1", "s-bob-offline"]
+);
+
+// Binary snapshot persistence reload check
+await wbAlice.flushPersistence();
+const crdtAliceReloaded = createCrdtService({
+  transport: crdtMesh.connectPeer("wb-alice-reloaded", { startOnline: false }),
+  persistence: sharedAlicePersistence,
+  wasmInput: wasmBytes,
+});
+const wbReloaded = await crdtAliceReloaded.openDocument<WhiteboardDoc>(
+  "whiteboard",
+  { init: initWhiteboardDoc }
+);
+assert.deepEqual(
+  getOrderedStrokes(wbReloaded.getDoc()).map((s) => s.id),
+  ["s-bob-1", "s-bob-offline"]
+);
+
+// Clear board propagates across peers
+clearWhiteboardDoc(wbAlice);
+await new Promise((r) => setTimeout(r, 40));
+assert.equal(getOrderedStrokes(wbBob.getDoc()).length, 0);
+
+crdtAlice.destroy();
+crdtBob.destroy();
+crdtAliceReloaded.destroy();
+
+/*//////////////////////////////////////////////////////////////
+      5. OFFICIAL/RPC ROUND-ROBIN FAILOVER & OVERRIDE TESTS
+//////////////////////////////////////////////////////////////*/
+
+for (const cid of [31337, 8453, 84532, 1, 11155111]) {
+  assert(
+    Array.isArray(DEFAULT_PUBLIC_RPC_POOLS[cid]) &&
+      DEFAULT_PUBLIC_RPC_POOLS[cid].length >= 1,
+    `Missing default RPC pool for chain #${cid}`
+  );
+}
+assert.equal(DEFAULT_PUBLIC_RPC_POOLS[31337][0], "http://127.0.0.1:8545");
+
+assert.deepEqual(
+  resolveRpcEndpointPool({
+    chainId: 8453,
+    customRpcUrl: "https://my-private-base.example.com/",
+    strictCustomOnly: true,
+  }),
+  { endpoints: ["https://my-private-base.example.com"], source: "local" }
+);
+
+const memStorageMap = new Map<string, string>();
+const memStorage: RpcStorageLike = {
+  getItem: (k) => memStorageMap.get(k) ?? null,
+  setItem: (k, v) => memStorageMap.set(k, v),
+  removeItem: (k) => memStorageMap.delete(k),
+};
+
+const hitOrder: string[] = [];
+let failPrimary = false;
+const mockRpcFetch: typeof fetch = async (input, init) => {
+  const url = String(input);
+  hitOrder.push(url);
+  const body = JSON.parse(String(init?.body || "{}")) as {
+    id: number;
+    method: string;
+  };
+
+  if (url === "https://rpc-a.example.com" && failPrimary) {
+    return new Response("Service Unavailable", { status: 503 });
+  }
+  if (body.method === "eth_chainId") {
+    return Response.json({ jsonrpc: "2.0", id: body.id, result: "0x2105" }); // 8453
+  }
+  if (body.method === "eth_call_revert") {
+    return Response.json({
+      jsonrpc: "2.0",
+      id: body.id,
+      error: { code: 3, message: "execution reverted: UnauthorizedPoster" },
+    });
+  }
+  return Response.json({
+    jsonrpc: "2.0",
+    id: body.id,
+    result: "0x10",
+  });
+};
+
+const rpcSvc = createRpcService({
+  chainId: 8453,
+  storage: memStorage,
+  fetchImpl: mockRpcFetch,
+  defaultPools: {
+    8453: ["https://rpc-a.example.com", "https://rpc-b.example.com"],
+  },
+});
+
+// Round-robin rotation across healthy endpoints
+assert.equal(await rpcSvc.getBlockNumber(), 16n);
+assert.equal(await rpcSvc.getBlockNumber(), 16n);
+assert.deepEqual(hitOrder, [
+  "https://rpc-a.example.com",
+  "https://rpc-b.example.com",
+]);
+
+// Failover when rpc-a returns 503
+hitOrder.length = 0;
+failPrimary = true;
+assert.equal(await rpcSvc.getBlockNumber(), 16n);
+assert.deepEqual(hitOrder, [
+  "https://rpc-a.example.com",
+  "https://rpc-b.example.com",
+]);
+assert.equal(rpcSvc.getStatus().activeEndpoint, "https://rpc-b.example.com");
+
+// Deterministic EVM revert throws RpcExecutionError immediately without retrying next node
+hitOrder.length = 0;
+failPrimary = false;
+await assert.rejects(
+  () => rpcSvc.request("eth_call_revert", []),
+  (err: unknown) => err instanceof RpcExecutionError
+);
+assert.equal(hitOrder.length, 1);
+
+// Custom localStorage RPC override + shared ERC-8244 legacy key sync
+await rpcSvc.setCustomRpc("https://custom-node.example.com/", true);
+assert.equal(
+  memStorage.getItem("moduleth:rpc:8453"),
+  "https://custom-node.example.com"
+);
+assert.deepEqual(rpcSvc.getStatus().endpoints, [
+  "https://custom-node.example.com",
+]);
+
+/*//////////////////////////////////////////////////////////////
+      6. OFFICIAL/BOARD & EXTENSION CALLDATA ABI EQUIVALENCE
+//////////////////////////////////////////////////////////////*/
+
+assert.equal(
+  encodeBoardPolicyExtensionData("owner-only"),
+  encodeAbiParameters(parseAbiParameters("uint8"), [0])
+);
+assert.equal(
+  encodeBoardPolicyExtensionData("anyone"),
+  encodeAbiParameters(parseAbiParameters("uint8"), [1])
+);
+assert.equal(
+  deriveExtensionCalldata("official/board", '{"postingPolicy":"anyone"}'),
+  encodeAbiParameters(parseAbiParameters("uint8"), [1])
+);
+assert.equal(
+  deriveExtensionCalldata("official/board", '{"postingPolicy":"owner-only"}'),
+  encodeAbiParameters(parseAbiParameters("uint8"), [0])
+);
+
+assert.equal(
+  encodeBoards(APP_ADDR),
+  encodeFunctionData({
+    abi: boardExtensionAbi,
+    functionName: "boards",
+    args: [APP_ADDR],
+  })
+);
+assert.equal(
+  encodePostCount(APP_ADDR),
+  encodeFunctionData({
+    abi: boardExtensionAbi,
+    functionName: "postCount",
+    args: [APP_ADDR],
+  })
+);
+assert.equal(
+  encodeGetPosts(APP_ADDR, 0, 25),
+  encodeFunctionData({
+    abi: boardExtensionAbi,
+    functionName: "getPosts",
+    args: [APP_ADDR, 0n, 25n],
+  })
+);
+assert.equal(
+  encodeCreatePost(APP_ADDR, "Permanent announcement on Base!", true),
+  encodeFunctionData({
+    abi: boardExtensionAbi,
+    functionName: "createPost",
+    args: [APP_ADDR, "Permanent announcement on Base!", true],
+  })
+);
+
+const encodedBoardsRes = encodeFunctionResult({
+  abi: boardExtensionAbi,
+  functionName: "boards",
+  result: [true, 1],
+});
+assert.deepEqual(decodeBoardsResult(encodedBoardsRes), {
+  installed: true,
+  policy: "anyone",
+});
+
+const encodedPostCountRes = encodeFunctionResult({
+  abi: boardExtensionAbi,
+  functionName: "postCount",
+  result: 42n,
+});
+assert.equal(decodePostCountResult(encodedPostCountRes), 42);
+
+const encodedPostsRes = encodeFunctionResult({
+  abi: boardExtensionAbi,
+  functionName: "getPosts",
+  result: [
+    {
+      id: 0n,
+      author: ownerAccount.address,
+      createdAt: 1700000100n,
+      pinned: true,
+      content: "Genesis Pinned Post",
+    },
+    {
+      id: 1n,
+      author: APP_ADDR,
+      createdAt: 1700000200n,
+      pinned: false,
+      content: "Community reply #1",
+    },
+    {
+      id: 2n,
+      author: APP_ADDR,
+      createdAt: 1700000300n,
+      pinned: false,
+      content: "Community reply #2",
+    },
+  ],
+});
+const decodedPosts = decodeGetPostsResult(encodedPostsRes);
+assert.equal(decodedPosts.length, 3);
+const sortedPosts = sortBoardPosts(decodedPosts);
+assert.deepEqual(
+  sortedPosts.map((p) => p.id),
+  [0, 2, 1]
+);
+
 console.log(
-  "modules unit tests (trystero + signed chat p2p-sync/ephemeral + admin ABI) passed"
+  "modules unit tests (trystero + chat + admin + automerge WASM/whiteboard + rpc failover + board ABI) passed"
 );

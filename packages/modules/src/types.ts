@@ -75,6 +75,107 @@ export interface TransportService {
   createChannel<T extends DataPayload = DataPayload>(name: string): TransportChannel<T>;
 }
 
+export type CrdtChangeSource = "local" | "remote" | "storage";
+
+export interface CrdtPersistenceAdapter {
+  load(docId: string): Promise<Uint8Array | null>;
+  save(docId: string, binary: Uint8Array): Promise<void>;
+  clear(docId: string): Promise<void>;
+}
+
+export interface CrdtDocSyncStatus {
+  docId: string;
+  peerCount: number;
+  syncedPeerIds: string[];
+  persistedBytes: number;
+  lastUpdatedAt: number | null;
+}
+
+export interface OpenCrdtDocumentOptions<
+  T extends Record<string, unknown> = Record<string, unknown>,
+> {
+  init?: (draft: T) => void;
+  persistence?: "indexeddb" | "memory";
+}
+
+export interface CrdtDocHandle<
+  T extends Record<string, unknown> = Record<string, unknown>,
+> {
+  readonly docId: string;
+  getDoc(): T;
+  getHeads(): string[];
+  change(mutator: (draft: T) => void, message?: string): T;
+  subscribe(
+    listener: (doc: T, meta: { source: CrdtChangeSource }) => void
+  ): CleanupFn;
+  getSyncStatus(): CrdtDocSyncStatus;
+  syncNow(targetPeerId?: string): Promise<void>;
+  flushPersistence(): Promise<void>;
+  clearLocalSnapshot(): Promise<void>;
+  destroy(): void;
+}
+
+export interface AutomergeConfig {
+  persistence?: "indexeddb" | "memory";
+}
+
+export interface CrdtServiceStatus {
+  wasmReady: boolean;
+  openDocIds: string[];
+  connectedPeers: number;
+  persistenceMode: "indexeddb" | "memory";
+  lastError?: string;
+}
+
+export interface CrdtService {
+  ensureReady(): Promise<void>;
+  openDocument<T extends Record<string, unknown> = Record<string, unknown>>(
+    docId: string,
+    opts?: OpenCrdtDocumentOptions<T>
+  ): Promise<CrdtDocHandle<T>>;
+  getStatus(): CrdtServiceStatus;
+  onStatusChange(cb: (status: CrdtServiceStatus) => void): CleanupFn;
+  destroy(): void;
+}
+
+export interface RpcConfig {
+  rpcUrls?: string[];
+  timeoutMs?: number;
+  showHeaderWidget?: boolean;
+}
+
+export interface RpcStatus {
+  chainId: number;
+  endpoints: string[];
+  activeEndpoint: string | null;
+  customRpcUrl: string;
+  strictCustomOnly: boolean;
+  source: "local" | "on-chain" | "default";
+  healthy: boolean;
+  latencyMs?: number;
+  lastError?: string;
+}
+
+export interface RpcService {
+  readonly chainId: number;
+  request<T = unknown>(
+    method: string,
+    params?: unknown[],
+    opts?: { chainId?: number }
+  ): Promise<T>;
+  ethCall(
+    call: { to: string; data: string; from?: string },
+    blockTag?: string,
+    chainId?: number
+  ): Promise<string>;
+  getBlockNumber(chainId?: number): Promise<bigint>;
+  getStatus(): RpcStatus;
+  setCustomRpc(url: string, strictCustomOnly?: boolean): Promise<void>;
+  clearCustomRpc(): Promise<void>;
+  probe(): Promise<RpcStatus>;
+  onStatusChange(cb: (status: RpcStatus) => void): CleanupFn;
+}
+
 export interface ConfigPropertySchema {
   type: "string" | "number" | "integer" | "boolean" | "array" | "object";
   title?: string;

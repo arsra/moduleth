@@ -10,6 +10,7 @@ import {
   decodeModuleSummariesResult,
   decodeModuleVersionMetadata,
   decodeStringResult,
+  deriveExtensionCalldata,
   encodeFreeze,
   encodeGetModuleSummaries,
   encodeGetModuleVersion,
@@ -603,7 +604,14 @@ function AdminDrawerView({
       setTxError("Invalid JSON syntax in module configuration.");
       return;
     }
-    const extHex = (extDataDrafts[selectedConfigModId] || "0x").trim() || "0x";
+    const modName =
+      ctx.boot.modules.find((m) => m.moduleId === selectedConfigModId)?.name ||
+      "";
+    const extHex = deriveExtensionCalldata(
+      modName,
+      minified,
+      extDataDrafts[selectedConfigModId]
+    );
     await executeTx(
       "Update Module Config",
       encodeSetModuleConfig(selectedConfigModId, minified, extHex)
@@ -646,12 +654,17 @@ function AdminDrawerView({
     }));
     const cfgs: ModuleConfigWriteInput[] = [];
     for (const m of staged) {
-      if (m.isNew && m.configJson && m.configJson.trim() !== "{}") {
+      const autoExt = deriveExtensionCalldata(m.name, m.configJson || "{}");
+      if (
+        m.isNew &&
+        ((m.configJson && m.configJson.trim() !== "{}") || autoExt !== "0x")
+      ) {
         try {
+          const minified = JSON.stringify(JSON.parse(m.configJson || "{}"));
           cfgs.push({
             moduleId: m.moduleId,
-            configJson: JSON.stringify(JSON.parse(m.configJson)),
-            extensionData: "0x",
+            configJson: minified,
+            extensionData: deriveExtensionCalldata(m.name, minified),
           });
         } catch {
           setTxError(`Invalid config JSON for ${m.name}`);
