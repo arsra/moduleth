@@ -1,0 +1,14 @@
+{
+  "name": "@moduleth/ethfs-utils",
+  "version": "0.1.0",
+  "type": "module",
+  "main": "./src/index.ts",
+  "types": "./src/index.ts",
+  "scripts": {
+    "build": "tsc --noEmit",
+    "test": "node --import tsx test/chunker.test.ts"
+  },
+  "dependencies": {
+    "viem": "^2.21.54"
+  }
+}

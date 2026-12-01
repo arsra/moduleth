@@ -1,0 +1,24 @@
+# Dependencies
+node_modules/
+.pnpm-store/
+
+# Build outputs
+dist/
+build/
+*.tsbuildinfo
+
+# Foundry
+contracts/out/
+contracts/cache/
+contracts/broadcast/
+contracts/lib/
+
+# Local runtime state
+.anvil/
+.local-deploy.json
+*.log
+
+# OS / Editor
+.DS_Store
+.env
+.env.local

@@ -1,0 +1,418 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.26;
+
+import {Ownable} from "solady/auth/Ownable.sol";
+import {LibClone} from "solady/utils/LibClone.sol";
+import {LibString} from "solady/utils/LibString.sol";
+import {DynamicBufferLib} from "solady/utils/DynamicBufferLib.sol";
+import {SSTORE2} from "solady/utils/SSTORE2.sol";
+import {IFileStore} from "ethfs/IFileStore.sol";
+import {IERC5219, KeyValue} from "./interfaces/IERC5219.sol";
+import {ModuleRegistry} from "./ModuleRegistry.sol";
+import {ModulethApp} from "./ModulethApp.sol";
+import {AssetRef, ModuleConfigInput, ModuleRef} from "./types/ModuleTypes.sol";
+import {JsonEscape} from "./utils/JsonEscape.sol";
+
+/// @title ModulethFactory — Open template catalog, CREATE2 EIP-1167 app spawner, and ERC-5219 Launchpad server
+contract ModulethFactory is Ownable, IERC5219 {
+    using DynamicBufferLib for DynamicBufferLib.DynamicBuffer;
+
+    struct TemplateInput {
+        string slug;
+        string title;
+        string description;
+        ModuleRef[] baseModules;
+        ModuleConfigInput[] defaultConfigs;
+    }
+
+    struct TemplateRecord {
+        uint256 templateId;
+        string slug;
+        string title;
+        string description;
+        address creator;
+        bool official;
+        uint64 createdAt;
+        ModuleRef[] baseModules;
+        ModuleConfigInput[] defaultConfigs;
+    }
+
+    struct AppInfo {
+        address app;
+        address creator;
+        uint256 templateId;
+        string initialTitle;
+        uint64 createdAt;
+    }
+
+    address public immutable registry;
+    address public immutable fileStore;
+    address public immutable appImplementation;
+
+    address[] internal _templatePointers;
+    AppInfo[] internal _allApps;
+    mapping(address owner => address[]) internal _appsByCreator;
+
+    // Optional on-chain EthFS Launchpad assets for web3://<factory>/
+    string public launchpadIndexEthfs;
+    bool public launchpadIndexGzipped;
+    AssetRef[] internal _launchpadAssets;
+
+    event TemplateCreated(
+        uint256 indexed templateId,
+        string slug,
+        string title,
+        address indexed creator,
+        bool official
+    );
+    event AppCreated(
+        address indexed app,
+        address indexed owner,
+        uint256 indexed templateId,
+        string title
+    );
+    event LaunchpadAssetsUpdated(string indexEthfsFile, uint256 assetCount);
+
+    error TemplateNotFound(uint256 templateId);
+    error EthFSFileMissing(string filename);
+
+    constructor(address _registry, address _fileStore, address _initialOwner) {
+        registry = _registry;
+        fileStore = _fileStore;
+        appImplementation = address(new ModulethApp(_registry, _fileStore));
+        _initializeOwner(_initialOwner);
+    }
+
+    function createTemplate(
+        TemplateInput calldata input
+    ) external returns (uint256 templateId) {
+        ModuleRegistry(registry).validateComposition(input.baseModules);
+
+        templateId = _templatePointers.length;
+        bool isOfficial = (msg.sender == owner());
+
+        TemplateRecord memory record = TemplateRecord({
+            templateId: templateId,
+            slug: input.slug,
+            title: input.title,
+            description: input.description,
+            creator: msg.sender,
+            official: isOfficial,
+            createdAt: uint64(block.timestamp),
+            baseModules: input.baseModules,
+            defaultConfigs: input.defaultConfigs
+        });
+
+        _templatePointers.push(SSTORE2.write(abi.encode(record)));
+        emit TemplateCreated(templateId, input.slug, input.title, msg.sender, isOfficial);
+    }
+
+    function getTemplate(uint256 templateId) public view returns (TemplateRecord memory) {
+        if (templateId >= _templatePointers.length) revert TemplateNotFound(templateId);
+        return abi.decode(SSTORE2.read(_templatePointers[templateId]), (TemplateRecord));
+    }
+
+    function totalTemplates() external view returns (uint256) {
+        return _templatePointers.length;
+    }
+
+    function getTemplates(
+        uint256 offset,
+        uint256 limit
+    ) external view returns (TemplateRecord[] memory out) {
+        uint256 total = _templatePointers.length;
+        if (offset >= total || limit == 0) return new TemplateRecord[](0);
+        uint256 end = offset + limit;
+        if (end > total) end = total;
+        out = new TemplateRecord[](end - offset);
+        for (uint256 i = offset; i < end; i++) {
+            out[i - offset] = abi.decode(SSTORE2.read(_templatePointers[i]), (TemplateRecord));
+        }
+    }
+
+    function predictAppAddress(address creator, bytes32 salt) external view returns (address) {
+        bytes32 effectiveSalt = keccak256(abi.encode(creator, salt));
+        return LibClone.predictDeterministicAddress(
+            appImplementation,
+            effectiveSalt,
+            address(this)
+        );
+    }
+
+    /// @notice Spawns an EIP-1167 ModulethApp clone from a template plus optional extra/override modules and configs
+    function createApp(
+        uint256 templateId,
+        string calldata title,
+        ModuleRef[] calldata extraModules,
+        ModuleConfigInput[] calldata configOverrides,
+        bytes32 salt
+    ) external returns (address app) {
+        TemplateRecord memory tpl = getTemplate(templateId);
+
+        ModuleRef[] memory mergedModules = _mergeModules(tpl.baseModules, extraModules);
+        ModuleConfigInput[] memory mergedConfigs = _mergeConfigs(
+            tpl.defaultConfigs,
+            configOverrides
+        );
+
+        bytes32 effectiveSalt = keccak256(abi.encode(msg.sender, salt));
+        app = LibClone.cloneDeterministic(appImplementation, effectiveSalt);
+        ModulethApp(app).initialize(msg.sender, title, mergedModules, mergedConfigs);
+
+        _allApps.push(
+            AppInfo({
+                app: app,
+                creator: msg.sender,
+                templateId: templateId,
+                initialTitle: title,
+                createdAt: uint64(block.timestamp)
+            })
+        );
+        _appsByCreator[msg.sender].push(app);
+
+        emit AppCreated(app, msg.sender, templateId, title);
+    }
+
+    /// @notice Spawns an EIP-1167 ModulethApp clone directly from an explicit module set without a template
+    function createCustomApp(
+        string calldata title,
+        ModuleRef[] calldata modules,
+        ModuleConfigInput[] calldata configs,
+        bytes32 salt
+    ) external returns (address app) {
+        bytes32 effectiveSalt = keccak256(abi.encode(msg.sender, salt));
+        app = LibClone.cloneDeterministic(appImplementation, effectiveSalt);
+        ModulethApp(app).initialize(msg.sender, title, modules, configs);
+
+        _allApps.push(
+            AppInfo({
+                app: app,
+                creator: msg.sender,
+                templateId: type(uint256).max,
+                initialTitle: title,
+                createdAt: uint64(block.timestamp)
+            })
+        );
+        _appsByCreator[msg.sender].push(app);
+
+        emit AppCreated(app, msg.sender, type(uint256).max, title);
+    }
+
+    function totalApps() external view returns (uint256) {
+        return _allApps.length;
+    }
+
+    function getApps(uint256 offset, uint256 limit) external view returns (AppInfo[] memory out) {
+        uint256 total = _allApps.length;
+        if (offset >= total || limit == 0) return new AppInfo[](0);
+        uint256 end = offset + limit;
+        if (end > total) end = total;
+        out = new AppInfo[](end - offset);
+        for (uint256 i = offset; i < end; i++) {
+            out[i - offset] = _allApps[i];
+        }
+    }
+
+    function getAppsByCreator(address creator) external view returns (address[] memory) {
+        return _appsByCreator[creator];
+    }
+
+    /*//////////////////////////////////////////////////////////////
+                     ON-CHAIN LAUNCHPAD (ERC-5219)
+    //////////////////////////////////////////////////////////////*/
+
+    function setLaunchpadAssets(
+        string calldata indexEthfs,
+        bool indexGzipped,
+        AssetRef[] calldata assets
+    ) external onlyOwner {
+        IFileStore store = IFileStore(fileStore);
+        if (bytes(indexEthfs).length > 0 && !store.fileExists(indexEthfs)) {
+            revert EthFSFileMissing(indexEthfs);
+        }
+        delete _launchpadAssets;
+        for (uint256 i = 0; i < assets.length; i++) {
+            if (!store.fileExists(assets[i].ethfsFilename)) {
+                revert EthFSFileMissing(assets[i].ethfsFilename);
+            }
+            _launchpadAssets.push(assets[i]);
+        }
+        launchpadIndexEthfs = indexEthfs;
+        launchpadIndexGzipped = indexGzipped;
+        emit LaunchpadAssetsUpdated(indexEthfs, assets.length);
+    }
+
+    function resolveMode() external pure override returns (bytes32) {
+        return "5219";
+    }
+
+    function request(
+        string[] memory resource,
+        KeyValue[] memory /* params */
+    )
+        external
+        view
+        override
+        returns (uint16 statusCode, string memory body, KeyValue[] memory headers)
+    {
+        if (
+            resource.length == 0 ||
+            (resource.length == 1 &&
+                (bytes(resource[0]).length == 0 ||
+                    keccak256(bytes(resource[0])) == keccak256("index.html")))
+        ) {
+            if (bytes(launchpadIndexEthfs).length > 0) {
+                body = IFileStore(fileStore).getFile(launchpadIndexEthfs).read();
+                if (launchpadIndexGzipped) {
+                    headers = new KeyValue[](2);
+                    headers[0] = KeyValue("Content-Type", "text/html; charset=utf-8");
+                    headers[1] = KeyValue("Content-Encoding", "gzip");
+                } else {
+                    headers = new KeyValue[](1);
+                    headers[0] = KeyValue("Content-Type", "text/html; charset=utf-8");
+                }
+                return (200, body, headers);
+            }
+
+            headers = new KeyValue[](1);
+            headers[0] = KeyValue("Content-Type", "text/html; charset=utf-8");
+            return (200, _renderFallbackLaunchpadHtml(), headers);
+        }
+
+        string memory reqPath = _joinPath(resource);
+        bytes32 targetHash = keccak256(bytes(reqPath));
+        for (uint256 i = 0; i < _launchpadAssets.length; i++) {
+            if (keccak256(bytes(_launchpadAssets[i].routePath)) == targetHash) {
+                AssetRef memory asset = _launchpadAssets[i];
+                body = IFileStore(fileStore).getFile(asset.ethfsFilename).read();
+                if (asset.gzipped) {
+                    headers = new KeyValue[](3);
+                    headers[0] = KeyValue("Content-Type", asset.contentType);
+                    headers[1] = KeyValue("Content-Encoding", "gzip");
+                    headers[2] = KeyValue("Cache-Control", "public, max-age=31536000, immutable");
+                } else {
+                    headers = new KeyValue[](2);
+                    headers[0] = KeyValue("Content-Type", asset.contentType);
+                    headers[1] = KeyValue("Cache-Control", "public, max-age=31536000, immutable");
+                }
+                return (200, body, headers);
+            }
+        }
+
+        headers = new KeyValue[](1);
+        headers[0] = KeyValue("Content-Type", "text/plain; charset=utf-8");
+        return (404, "Not Found", headers);
+    }
+
+    function _renderFallbackLaunchpadHtml() internal view returns (string memory) {
+        DynamicBufferLib.DynamicBuffer memory buf;
+        buf.p("<!DOCTYPE html><html><head><meta charset=\"utf-8\"/><title>Moduleth Factory</title>");
+        buf.p("<style>body{background:#0b0d12;color:#e8ecf4;font-family:system-ui,sans-serif;padding:2rem;max-width:720px;margin:0 auto}code{color:#5b8cff}</style></head><body>");
+        buf.p("<h1>Moduleth Factory</h1><p>Factory: <code>");
+        buf.p(bytes(LibString.toHexStringChecksummed(address(this))));
+        buf.p("</code></p><p>Templates registered: <strong>");
+        buf.p(bytes(LibString.toString(_templatePointers.length)));
+        buf.p("</strong> | Spawned apps: <strong>");
+        buf.p(bytes(LibString.toString(_allApps.length)));
+        buf.p("</strong></p><ul>");
+        for (uint256 i = 0; i < _allApps.length; i++) {
+            buf.p("<li>");
+            buf.p(bytes(JsonEscape.escapeHtml(_allApps[i].initialTitle)));
+            buf.p(" &mdash; <code>");
+            buf.p(bytes(LibString.toHexStringChecksummed(_allApps[i].app)));
+            buf.p("</code></li>");
+        }
+        buf.p("</ul></body></html>");
+        return string(buf.data);
+    }
+
+    function _mergeModules(
+        ModuleRef[] memory base,
+        ModuleRef[] calldata extra
+    ) internal pure returns (ModuleRef[] memory out) {
+        if (extra.length == 0) return base;
+        ModuleRef[] memory temp = new ModuleRef[](base.length + extra.length);
+        uint256 count = 0;
+
+        for (uint256 i = 0; i < base.length; i++) {
+            uint32 ver = base[i].version;
+            for (uint256 j = 0; j < extra.length; j++) {
+                if (extra[j].moduleId == base[i].moduleId) {
+                    ver = extra[j].version;
+                    break;
+                }
+            }
+            temp[count++] = ModuleRef({moduleId: base[i].moduleId, version: ver});
+        }
+
+        for (uint256 j = 0; j < extra.length; j++) {
+            bool inBase = false;
+            for (uint256 i = 0; i < base.length; i++) {
+                if (base[i].moduleId == extra[j].moduleId) {
+                    inBase = true;
+                    break;
+                }
+            }
+            if (!inBase) {
+                temp[count++] = extra[j];
+            }
+        }
+
+        out = new ModuleRef[](count);
+        for (uint256 k = 0; k < count; k++) {
+            out[k] = temp[k];
+        }
+    }
+
+    function _mergeConfigs(
+        ModuleConfigInput[] memory defaults,
+        ModuleConfigInput[] calldata overrides
+    ) internal pure returns (ModuleConfigInput[] memory out) {
+        if (overrides.length == 0) return defaults;
+        ModuleConfigInput[] memory temp = new ModuleConfigInput[](
+            defaults.length + overrides.length
+        );
+        uint256 count = 0;
+
+        for (uint256 i = 0; i < defaults.length; i++) {
+            ModuleConfigInput memory entry = defaults[i];
+            for (uint256 j = 0; j < overrides.length; j++) {
+                if (overrides[j].moduleId == defaults[i].moduleId) {
+                    entry = overrides[j];
+                    break;
+                }
+            }
+            temp[count++] = entry;
+        }
+
+        for (uint256 j = 0; j < overrides.length; j++) {
+            bool inDefaults = false;
+            for (uint256 i = 0; i < defaults.length; i++) {
+                if (defaults[i].moduleId == overrides[j].moduleId) {
+                    inDefaults = true;
+                    break;
+                }
+            }
+            if (!inDefaults) {
+                temp[count++] = overrides[j];
+            }
+        }
+
+        out = new ModuleConfigInput[](count);
+        for (uint256 k = 0; k < count; k++) {
+            out[k] = temp[k];
+        }
+    }
+
+    function _joinPath(string[] memory segments) internal pure returns (string memory) {
+        DynamicBufferLib.DynamicBuffer memory buf;
+        bool first = true;
+        for (uint256 i = 0; i < segments.length; i++) {
+            if (bytes(segments[i]).length == 0) continue;
+            if (!first) buf.p("/");
+            buf.p(bytes(segments[i]));
+            first = false;
+        }
+        return string(buf.data);
+    }
+}

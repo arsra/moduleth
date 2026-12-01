@@ -1,0 +1,31 @@
+# Moduleth
+
+Maximally on-chain, composable web apps built from EthFS (`FileStore`) bundles, ERC-5219 (`web3://`) contract servers, Trystero WebRTC P2P rooms, and Automerge CRDT documents.
+
+See [ARCHITECTURE.md](./ARCHITECTURE.md) for the complete protocol design and milestone tracker.
+
+## Quickstart (Local Anvil Spine)
+
+```bash
+# 1. Build JS/Preact EthFS bundles & typecheck packages
+pnpm build
+
+# 2. Boot local Anvil, deploy canonical EthFS FileStore (0xFe1411...fa0FB) + Moduleth contracts,
+#    upload gzipped bundles to SSTORE2 bytecode, spawn a starter app, and start the ERC-5219 gateway:
+pnpm dev:spine
+```
+
+Then open **http://127.0.0.1:3000/** in your browser and click **Open On-Chain App**.
+
+## Running Tests
+
+```bash
+# Solidity contract suite (ModuleRegistry, ModulethApp ERC-5219 + gzip, ModulethFactory, BoardExtension)
+pnpm test:contracts
+
+# TypeScript unit tests (EthFS SSTORE2 chunker + EIP-712 zero-RPC signature recovery)
+pnpm -r --filter './packages/*' test
+
+# End-to-end Anvil + EthFS + ERC-5219 HTTP gateway verification
+pnpm verify:spine
+```

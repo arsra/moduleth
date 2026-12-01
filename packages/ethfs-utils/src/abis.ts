@@ -1,0 +1,355 @@
+export const erc5219Abi = [
+  {
+    type: "function",
+    name: "resolveMode",
+    stateMutability: "view",
+    inputs: [],
+    outputs: [{ name: "", type: "bytes32" }],
+  },
+  {
+    type: "function",
+    name: "request",
+    stateMutability: "view",
+    inputs: [
+      { name: "resource", type: "string[]" },
+      {
+        name: "params",
+        type: "tuple[]",
+        components: [
+          { name: "key", type: "string" },
+          { name: "value", type: "string" },
+        ],
+      },
+    ],
+    outputs: [
+      { name: "statusCode", type: "uint16" },
+      { name: "body", type: "string" },
+      {
+        name: "headers",
+        type: "tuple[]",
+        components: [
+          { name: "key", type: "string" },
+          { name: "value", type: "string" },
+        ],
+      },
+    ],
+  },
+] as const;
+
+export const moduleRegistryAbi = [
+  {
+    type: "function",
+    name: "computeModuleId",
+    stateMutability: "pure",
+    inputs: [
+      { name: "namespace", type: "string" },
+      { name: "slug", type: "string" },
+    ],
+    outputs: [{ name: "", type: "bytes32" }],
+  },
+  {
+    type: "function",
+    name: "latestVersion",
+    stateMutability: "view",
+    inputs: [{ name: "moduleId", type: "bytes32" }],
+    outputs: [{ name: "", type: "uint32" }],
+  },
+  {
+    type: "function",
+    name: "publishModule",
+    stateMutability: "nonpayable",
+    inputs: [
+      {
+        name: "input",
+        type: "tuple",
+        components: [
+          { name: "namespace", type: "string" },
+          { name: "slug", type: "string" },
+          { name: "kind", type: "uint8" },
+          { name: "label", type: "string" },
+          { name: "entrySpecifier", type: "string" },
+          { name: "manifestEthfsFile", type: "string" },
+          { name: "provides", type: "bytes32[]" },
+          { name: "requires", type: "bytes32[]" },
+          { name: "extension", type: "address" },
+          {
+            name: "assets",
+            type: "tuple[]",
+            components: [
+              { name: "routePath", type: "string" },
+              { name: "ethfsFilename", type: "string" },
+              { name: "contentType", type: "string" },
+              { name: "gzipped", type: "bool" },
+            ],
+          },
+          {
+            name: "imports",
+            type: "tuple[]",
+            components: [
+              { name: "specifier", type: "string" },
+              { name: "routePath", type: "string" },
+            ],
+          },
+        ],
+      },
+    ],
+    outputs: [
+      { name: "moduleId", type: "bytes32" },
+      { name: "version", type: "uint32" },
+    ],
+  },
+  {
+    type: "function",
+    name: "getModuleSummaries",
+    stateMutability: "view",
+    inputs: [
+      { name: "offset", type: "uint256" },
+      { name: "limit", type: "uint256" },
+    ],
+    outputs: [
+      {
+        name: "out",
+        type: "tuple[]",
+        components: [
+          { name: "moduleId", type: "bytes32" },
+          { name: "namespace", type: "string" },
+          { name: "slug", type: "string" },
+          { name: "label", type: "string" },
+          { name: "latestKind", type: "uint8" },
+          { name: "latestVersion", type: "uint32" },
+          { name: "official", type: "bool" },
+        ],
+      },
+    ],
+  },
+] as const;
+
+export const modulethFactoryAbi = [
+  ...erc5219Abi,
+  {
+    type: "function",
+    name: "createTemplate",
+    stateMutability: "nonpayable",
+    inputs: [
+      {
+        name: "input",
+        type: "tuple",
+        components: [
+          { name: "slug", type: "string" },
+          { name: "title", type: "string" },
+          { name: "description", type: "string" },
+          {
+            name: "baseModules",
+            type: "tuple[]",
+            components: [
+              { name: "moduleId", type: "bytes32" },
+              { name: "version", type: "uint32" },
+            ],
+          },
+          {
+            name: "defaultConfigs",
+            type: "tuple[]",
+            components: [
+              { name: "moduleId", type: "bytes32" },
+              { name: "configJson", type: "string" },
+              { name: "extensionData", type: "bytes" },
+            ],
+          },
+        ],
+      },
+    ],
+    outputs: [{ name: "templateId", type: "uint256" }],
+  },
+  {
+    type: "function",
+    name: "predictAppAddress",
+    stateMutability: "view",
+    inputs: [
+      { name: "creator", type: "address" },
+      { name: "salt", type: "bytes32" },
+    ],
+    outputs: [{ name: "", type: "address" }],
+  },
+  {
+    type: "function",
+    name: "createApp",
+    stateMutability: "nonpayable",
+    inputs: [
+      { name: "templateId", type: "uint256" },
+      { name: "title", type: "string" },
+      {
+        name: "extraModules",
+        type: "tuple[]",
+        components: [
+          { name: "moduleId", type: "bytes32" },
+          { name: "version", type: "uint32" },
+        ],
+      },
+      {
+        name: "configOverrides",
+        type: "tuple[]",
+        components: [
+          { name: "moduleId", type: "bytes32" },
+          { name: "configJson", type: "string" },
+          { name: "extensionData", type: "bytes" },
+        ],
+      },
+      { name: "salt", type: "bytes32" },
+    ],
+    outputs: [{ name: "app", type: "address" }],
+  },
+  {
+    type: "function",
+    name: "totalApps",
+    stateMutability: "view",
+    inputs: [],
+    outputs: [{ name: "", type: "uint256" }],
+  },
+  {
+    type: "function",
+    name: "getApps",
+    stateMutability: "view",
+    inputs: [
+      { name: "offset", type: "uint256" },
+      { name: "limit", type: "uint256" },
+    ],
+    outputs: [
+      {
+        name: "out",
+        type: "tuple[]",
+        components: [
+          { name: "app", type: "address" },
+          { name: "creator", type: "address" },
+          { name: "templateId", type: "uint256" },
+          { name: "initialTitle", type: "string" },
+          { name: "createdAt", type: "uint64" },
+        ],
+      },
+    ],
+  },
+  {
+    type: "function",
+    name: "getTemplates",
+    stateMutability: "view",
+    inputs: [
+      { name: "offset", type: "uint256" },
+      { name: "limit", type: "uint256" },
+    ],
+    outputs: [
+      {
+        name: "out",
+        type: "tuple[]",
+        components: [
+          { name: "templateId", type: "uint256" },
+          { name: "slug", type: "string" },
+          { name: "title", type: "string" },
+          { name: "description", type: "string" },
+          { name: "creator", type: "address" },
+          { name: "official", type: "bool" },
+          { name: "createdAt", type: "uint64" },
+          {
+            name: "baseModules",
+            type: "tuple[]",
+            components: [
+              { name: "moduleId", type: "bytes32" },
+              { name: "version", type: "uint32" },
+            ],
+          },
+          {
+            name: "defaultConfigs",
+            type: "tuple[]",
+            components: [
+              { name: "moduleId", type: "bytes32" },
+              { name: "configJson", type: "string" },
+              { name: "extensionData", type: "bytes" },
+            ],
+          },
+        ],
+      },
+    ],
+  },
+] as const;
+
+export const modulethAppAbi = [
+  ...erc5219Abi,
+  {
+    type: "function",
+    name: "owner",
+    stateMutability: "view",
+    inputs: [],
+    outputs: [{ name: "", type: "address" }],
+  },
+  {
+    type: "function",
+    name: "frozen",
+    stateMutability: "view",
+    inputs: [],
+    outputs: [{ name: "", type: "bool" }],
+  },
+  {
+    type: "function",
+    name: "appTitle",
+    stateMutability: "view",
+    inputs: [],
+    outputs: [{ name: "", type: "string" }],
+  },
+  {
+    type: "function",
+    name: "getActiveModules",
+    stateMutability: "view",
+    inputs: [],
+    outputs: [
+      {
+        name: "",
+        type: "tuple[]",
+        components: [
+          { name: "moduleId", type: "bytes32" },
+          { name: "version", type: "uint32" },
+        ],
+      },
+    ],
+  },
+  {
+    type: "function",
+    name: "setModules",
+    stateMutability: "nonpayable",
+    inputs: [
+      {
+        name: "nextModules",
+        type: "tuple[]",
+        components: [
+          { name: "moduleId", type: "bytes32" },
+          { name: "version", type: "uint32" },
+        ],
+      },
+      {
+        name: "configs",
+        type: "tuple[]",
+        components: [
+          { name: "moduleId", type: "bytes32" },
+          { name: "configJson", type: "string" },
+          { name: "extensionData", type: "bytes" },
+        ],
+      },
+    ],
+    outputs: [],
+  },
+  {
+    type: "function",
+    name: "setModuleConfig",
+    stateMutability: "nonpayable",
+    inputs: [
+      { name: "moduleId", type: "bytes32" },
+      { name: "configJson", type: "string" },
+      { name: "extensionData", type: "bytes" },
+    ],
+    outputs: [],
+  },
+  {
+    type: "function",
+    name: "freeze",
+    stateMutability: "nonpayable",
+    inputs: [],
+    outputs: [],
+  },
+] as const;

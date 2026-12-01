@@ -1,0 +1,24 @@
+{
+  "name": "@moduleth/core",
+  "version": "0.1.0",
+  "type": "module",
+  "main": "./src/index.ts",
+  "types": "./src/index.ts",
+  "exports": {
+    ".": "./src/index.ts",
+    "./types": "./src/types.ts",
+    "./eth-crypto": "./src/eth-crypto.ts"
+  },
+  "scripts": {
+    "build": "node --import tsx scripts/build.ts",
+    "test": "node --import tsx test/identity.test.ts"
+  },
+  "dependencies": {
+    "@noble/curves": "^1.8.1",
+    "@noble/hashes": "^1.7.1",
+    "preact": "^10.25.4"
+  },
+  "devDependencies": {
+    "esbuild": "^0.24.2"
+  }
+}

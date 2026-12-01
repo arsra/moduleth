@@ -1,0 +1,16 @@
+{
+  "name": "@moduleth/modules",
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "build": "node --import tsx scripts/build.ts",
+    "test": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@moduleth/core": "workspace:*",
+    "preact": "^10.25.4"
+  },
+  "devDependencies": {
+    "esbuild": "^0.24.2"
+  }
+}
