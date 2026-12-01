@@ -68,7 +68,10 @@ export interface IdentityService {
   readonly activeProvider: EIP1193Provider | null;
   getDisplayName(): string;
   discoverWallets(): DiscoveredWallet[];
-  linkWallet(preferred?: DiscoveredWallet): Promise<WalletDelegation>;
+  linkWallet(
+    preferred?: DiscoveredWallet,
+    opts?: { signal?: AbortSignal; onPendingExtension?: () => void }
+  ): Promise<WalletDelegation>;
   unlinkWallet(): void;
   onChange(listener: () => void): CleanupFn;
   signEnvelope<T>(payload: T): Promise<SignedEnvelope<T>>;

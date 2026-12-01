@@ -17,6 +17,10 @@ interface StoredSession {
   delegation: WalletDelegation | null;
 }
 
+interface RpcError extends Error {
+  code?: number;
+}
+
 function bytesToHex(bytes: Uint8Array): string {
   let out = "0x";
   for (let i = 0; i < bytes.length; i++) {
@@ -36,6 +40,24 @@ function hexToBytes(hex: string): Uint8Array {
 
 export function shortAddress(addr: string): string {
   return `${addr.slice(0, 6)}…${addr.slice(-4)}`;
+}
+
+export function isUserRejectedError(err: unknown): boolean {
+  const code = (err as RpcError)?.code;
+  const msg = ((err as Error)?.message || "").toLowerCase();
+  return (
+    code === 4001 ||
+    msg.includes("user rejected") ||
+    msg.includes("user denied") ||
+    msg.includes("cancelled") ||
+    msg.includes("canceled")
+  );
+}
+
+export function isPendingWalletRequestError(err: unknown): boolean {
+  const code = (err as RpcError)?.code;
+  const msg = ((err as Error)?.message || "").toLowerCase();
+  return code === -32002 || msg.includes("already pending");
 }
 
 export async function createIdentityService(
@@ -67,6 +89,7 @@ export async function createIdentityService(
   let privateKey: CryptoKey;
   let publicKeyHex: string;
   let delegation: WalletDelegation | null = null;
+  let inflightAccountReq: Promise<string[]> | null = null;
 
   const rawSaved =
     typeof localStorage !== "undefined" ? localStorage.getItem(storageKey) : null;
@@ -127,7 +150,9 @@ export async function createIdentityService(
     for (const fn of listeners) fn();
   }
 
-  const sessionId = `guest:${publicKeyHex.slice(4, 10)}`;
+  function getSessionId() {
+    return `guest:${publicKeyHex.slice(4, 10)}`;
+  }
 
   function getWallets(): DiscoveredWallet[] {
     const list = Array.from(discovered.values());
@@ -145,9 +170,96 @@ export async function createIdentityService(
     return list;
   }
 
+  /**
+   * Resolves an unlocked wallet address without soft-locking when an extension popup
+   * was closed while locked (-32002 already pending):
+   * 1. Checks `eth_accounts` first (non-blocking, 0 popup if already permitted & unlocked).
+   * 2. Reuses any in-flight `eth_requestAccounts` promise within this tab.
+   * 3. If `-32002` occurs (extension still has a pending unlock/permission badge from earlier),
+   *    waits cleanly via `accountsChanged` + gentle `eth_accounts` polling until the user unlocks
+   *    the extension or aborts via `signal`.
+   */
+  async function obtainWalletAccount(
+    provider: EIP1193Provider,
+    signal?: AbortSignal,
+    onPendingExtensionUnlock?: () => void
+  ): Promise<string> {
+    const existing = (await provider
+      .request({ method: "eth_accounts" })
+      .catch(() => [])) as string[];
+    if (existing?.[0]) return existing[0];
+
+    try {
+      if (!inflightAccountReq) {
+        inflightAccountReq = (
+          provider.request({ method: "eth_requestAccounts" }) as Promise<
+            string[]
+          >
+        ).finally(() => {
+          inflightAccountReq = null;
+        });
+      }
+      const accounts = await raceAbort(inflightAccountReq, signal);
+      if (accounts?.[0]) return accounts[0];
+      throw new Error("No account returned by wallet");
+    } catch (err) {
+      if (isPendingWalletRequestError(err)) {
+        onPendingExtensionUnlock?.();
+        return waitForExtensionUnlock(provider, signal);
+      }
+      throw err;
+    }
+  }
+
+  function waitForExtensionUnlock(
+    provider: EIP1193Provider,
+    signal?: AbortSignal
+  ): Promise<string> {
+    return new Promise<string>((resolve, reject) => {
+      if (signal?.aborted) {
+        reject(Object.assign(new Error("Cancelled"), { code: 4001 }));
+        return;
+      }
+
+      const cleanup = () => {
+        clearInterval(poller);
+        provider.removeListener?.("accountsChanged", onAccounts);
+        signal?.removeEventListener("abort", onAbort);
+      };
+
+      const onAbort = () => {
+        cleanup();
+        reject(Object.assign(new Error("Cancelled"), { code: 4001 }));
+      };
+
+      const onAccounts = (accs: unknown) => {
+        const list = accs as string[];
+        if (list?.[0]) {
+          cleanup();
+          resolve(list[0]);
+        }
+      };
+
+      const poller = setInterval(async () => {
+        try {
+          const accs = (await provider.request({
+            method: "eth_accounts",
+          })) as string[];
+          if (accs?.[0]) {
+            cleanup();
+            resolve(accs[0]);
+          }
+        } catch {}
+      }, 1200);
+
+      provider.on?.("accountsChanged", onAccounts);
+      signal?.addEventListener("abort", onAbort, { once: true });
+    });
+  }
+
   return {
     get sessionId() {
-      return sessionId;
+      return getSessionId();
     },
     get sessionPubKey() {
       return publicKeyHex;
@@ -159,42 +271,51 @@ export async function createIdentityService(
       return activeProvider ?? getWallets()[0]?.provider ?? null;
     },
     getDisplayName() {
-      return delegation ? shortAddress(delegation.wallet) : sessionId;
+      return delegation ? shortAddress(delegation.wallet) : getSessionId();
     },
     discoverWallets: getWallets,
-    async linkWallet(preferred?: DiscoveredWallet): Promise<WalletDelegation> {
+    async linkWallet(
+      preferred?: DiscoveredWallet,
+      opts?: { signal?: AbortSignal; onPendingExtension?: () => void }
+    ): Promise<WalletDelegation> {
       const target = preferred ?? getWallets()[0];
       if (!target) {
-        throw new Error("No Ethereum wallet detected (EIP-6963 or window.ethereum)");
+        throw new Error(
+          "No Ethereum wallet detected (install a wallet extension)"
+        );
       }
       activeProvider = target.provider;
-      const accounts = (await target.provider.request({
-        method: "eth_requestAccounts",
-      })) as string[];
-      const wallet = accounts?.[0];
-      if (!wallet) throw new Error("No account returned by wallet");
+
+      const wallet = await obtainWalletAccount(
+        target.provider,
+        opts?.signal,
+        opts?.onPendingExtension
+      );
 
       const nowSec = Math.floor(Date.now() / 1000);
-      const expiresAt = nowSec + 7 * 24 * 3600; // 7-day session delegation
+      const expiresAt = nowSec + 7 * 24 * 3600;
 
       const ethCrypto = await import("@moduleth/eth-crypto");
       const msg = {
         app: boot.appAddress,
+        appChainId: boot.chainId,
         wallet,
         sessionPubKey: publicKeyHex,
         issuedAt: nowSec,
         expiresAt,
       };
-      const typedData = ethCrypto.buildDelegationTypedData(boot.chainId, msg);
-      // JSON.stringify needs BigInt serialized cleanly for eth_signTypedData_v4
+      const typedData = ethCrypto.buildDelegationTypedData(msg);
       const serialized = JSON.stringify(typedData, (_k, v) =>
         typeof v === "bigint" ? v.toString() : v
       );
 
-      const eip712Sig = (await target.provider.request({
-        method: "eth_signTypedData_v4",
-        params: [wallet, serialized],
-      })) as string;
+      const eip712Sig = await raceAbort(
+        target.provider.request({
+          method: "eth_signTypedData_v4",
+          params: [wallet, serialized],
+        }) as Promise<string>,
+        opts?.signal
+      );
 
       delegation = { wallet, issuedAt: nowSec, expiresAt, eip712Sig };
       await persist();
@@ -203,8 +324,14 @@ export async function createIdentityService(
     },
     unlinkWallet() {
       delegation = null;
-      void persist();
-      notify();
+      // Rotate to a fresh WebCrypto guest session keypair so post-unlink messages
+      // cannot be correlated with the previously linked 0x wallet!
+      void generateFreshSession().then(async (fresh) => {
+        privateKey = fresh.privateKey;
+        publicKeyHex = fresh.publicKeyHex;
+        await persist();
+        notify();
+      });
     },
     onChange(listener: () => void): CleanupFn {
       listeners.add(listener);
@@ -268,9 +395,9 @@ export async function createIdentityService(
           if (envSec <= d.expiresAt + 60) {
             const ethCrypto = await import("@moduleth/eth-crypto");
             const recovered = ethCrypto.recoverSessionDelegationSigner(
-              boot.chainId,
               {
                 app: boot.appAddress,
+                appChainId: boot.chainId,
                 wallet: d.wallet,
                 sessionPubKey: envelope.sessionPubKey,
                 issuedAt: d.issuedAt,
@@ -299,4 +426,26 @@ export async function createIdentityService(
       }
     },
   };
+}
+
+function raceAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    return Promise.reject(Object.assign(new Error("Cancelled"), { code: 4001 }));
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () =>
+      reject(Object.assign(new Error("Cancelled"), { code: 4001 }));
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (val) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(val);
+      },
+      (err) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(err);
+      }
+    );
+  });
 }

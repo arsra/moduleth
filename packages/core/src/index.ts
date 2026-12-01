@@ -1,4 +1,8 @@
-import { createIdentityService, shortAddress } from "./identity.ts";
+import {
+  createIdentityService,
+  isUserRejectedError,
+  shortAddress,
+} from "./identity.ts";
 import type {
   AppContext,
   BootModuleEntry,
@@ -229,18 +233,39 @@ export async function bootKernel(): Promise<void> {
     idGroup.appendChild(idPill);
 
     if (!del) {
+      let abortCtrl: AbortController | null = null;
       const linkBtn = document.createElement("button");
       linkBtn.className = "mth-btn pri";
       linkBtn.textContent = "Link Wallet";
       linkBtn.onclick = async () => {
-        linkBtn.disabled = true;
-        linkBtn.textContent = "Signing…";
+        if (abortCtrl) {
+          abortCtrl.abort();
+          return;
+        }
+        abortCtrl = new AbortController();
+        linkBtn.className = "mth-btn";
+        linkBtn.textContent = "Check Wallet · Cancel";
+        linkBtn.title = "Click to stop waiting on your wallet extension";
         try {
-          await identity.linkWallet();
+          await identity.linkWallet(undefined, {
+            signal: abortCtrl.signal,
+            onPendingExtension: () => {
+              linkBtn.textContent = "Open Extension Icon · Cancel";
+              linkBtn.title =
+                "A login/permission request is waiting on your browser wallet icon (top-right toolbar). Unlock it there, or click here to cancel.";
+            },
+          });
         } catch (err) {
-          alert((err as Error).message);
-          linkBtn.disabled = false;
-          linkBtn.textContent = "Link Wallet";
+          if (!isUserRejectedError(err)) {
+            alert((err as Error).message);
+          }
+        } finally {
+          abortCtrl = null;
+          if (!identity.delegation) {
+            linkBtn.className = "mth-btn pri";
+            linkBtn.textContent = "Link Wallet";
+            linkBtn.title = "";
+          }
         }
       };
       idGroup.appendChild(linkBtn);

@@ -5,26 +5,29 @@ const encoder = new TextEncoder();
 
 export interface SessionDelegationMessage {
   app: string;
+  appChainId: number;
   wallet: string;
   sessionPubKey: string;
   issuedAt: number;
   expiresAt: number;
 }
 
-export function buildDelegationTypedData(
-  chainId: number,
-  msg: SessionDelegationMessage
-) {
+/**
+ * Uses a chain-agnostic EIP712Domain (omitting domain.chainId so wallets on Mainnet/Base
+ * don't reject off-chain signing on L2/Anvil) while still binding `appChainId` inside the
+ * signed `SessionDelegation` struct to prevent cross-chain replay.
+ */
+export function buildDelegationTypedData(msg: SessionDelegationMessage) {
   return {
     types: {
       EIP712Domain: [
         { name: "name", type: "string" },
         { name: "version", type: "string" },
-        { name: "chainId", type: "uint256" },
         { name: "verifyingContract", type: "address" },
       ],
       SessionDelegation: [
         { name: "app", type: "address" },
+        { name: "appChainId", type: "uint256" },
         { name: "wallet", type: "address" },
         { name: "sessionPubKey", type: "string" },
         { name: "issuedAt", type: "uint64" },
@@ -35,11 +38,11 @@ export function buildDelegationTypedData(
     domain: {
       name: "ModulethSession",
       version: "1",
-      chainId,
       verifyingContract: msg.app as `0x${string}`,
     },
     message: {
       app: msg.app as `0x${string}`,
+      appChainId: BigInt(msg.appChainId),
       wallet: msg.wallet as `0x${string}`,
       sessionPubKey: msg.sessionPubKey,
       issuedAt: BigInt(msg.issuedAt),
@@ -96,35 +99,27 @@ function concat(...arrays: Uint8Array[]): Uint8Array {
 
 const DOMAIN_TYPEHASH = keccak_256(
   encoder.encode(
-    "EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)"
+    "EIP712Domain(string name,string version,address verifyingContract)"
   )
 );
 const NAME_HASH = keccak_256(encoder.encode("ModulethSession"));
 const VERSION_HASH = keccak_256(encoder.encode("1"));
 const DELEGATION_TYPEHASH = keccak_256(
   encoder.encode(
-    "SessionDelegation(address app,address wallet,string sessionPubKey,uint64 issuedAt,uint64 expiresAt)"
+    "SessionDelegation(address app,uint256 appChainId,address wallet,string sessionPubKey,uint64 issuedAt,uint64 expiresAt)"
   )
 );
 
-export function hashSessionDelegation(
-  chainId: number,
-  msg: SessionDelegationMessage
-): Uint8Array {
+export function hashSessionDelegation(msg: SessionDelegationMessage): Uint8Array {
   const domainSeparator = keccak_256(
-    concat(
-      DOMAIN_TYPEHASH,
-      NAME_HASH,
-      VERSION_HASH,
-      encodeUint256(chainId),
-      encodeAddress(msg.app)
-    )
+    concat(DOMAIN_TYPEHASH, NAME_HASH, VERSION_HASH, encodeAddress(msg.app))
   );
 
   const structHash = keccak_256(
     concat(
       DELEGATION_TYPEHASH,
       encodeAddress(msg.app),
+      encodeUint256(msg.appChainId),
       encodeAddress(msg.wallet),
       keccak_256(encoder.encode(msg.sessionPubKey)),
       encodeUint256(msg.issuedAt),
@@ -141,11 +136,10 @@ export function hashSessionDelegation(
  * Recovers the Ethereum 0x signer address from an EIP-712 SessionDelegation signature purely in JS (0 RPC calls).
  */
 export function recoverSessionDelegationSigner(
-  chainId: number,
   msg: SessionDelegationMessage,
   signatureHex: string
 ): string {
-  const digest = hashSessionDelegation(chainId, msg);
+  const digest = hashSessionDelegation(msg);
   const sigBytes = hexToBytes(signatureHex);
   if (sigBytes.length !== 65) {
     throw new Error("Invalid 65-byte secp256k1 signature");
@@ -156,7 +150,7 @@ export function recoverSessionDelegationSigner(
   if (v !== 0 && v !== 1) throw new Error(`Invalid recovery id: ${v}`);
 
   const sig = secp256k1.Signature.fromCompact(rAndS).addRecoveryBit(v);
-  const pubKeyUncompressed = sig.recoverPublicKey(digest).toRawBytes(false); // 65 bytes starting with 0x04
+  const pubKeyUncompressed = sig.recoverPublicKey(digest).toRawBytes(false);
   const addrBytes = keccak_256(pubKeyUncompressed.subarray(1)).subarray(12);
   return bytesToHex(addrBytes).toLowerCase();
 }
