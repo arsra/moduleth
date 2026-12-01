@@ -27,12 +27,14 @@ export interface TrysteroLocalSettings {
   turnCredentialsUrl?: string;
   /** Strict WebRTC relay-only mode (iceTransportPolicy: "relay") to hide host/STUN IPs from peers */
   relayOnly?: boolean;
+  /** Per-origin user opt-in to auto-connect on future visits without showing the gate */
+  autoConnect?: boolean;
 }
 
 export type RelaySource = "local" | "on-chain" | "default";
 
 export interface TransportStatus {
-  state: "connecting" | "ready" | "reconnecting" | "error";
+  state: "gated" | "connecting" | "ready" | "reconnecting" | "error";
   roomId: string;
   selfPeerId: string;
   peerIds: string[];
@@ -58,8 +60,14 @@ export interface TransportService {
   getStatus(): TransportStatus;
   getRoom(): Room | null;
   getLocalSettings(): TrysteroLocalSettings;
-  updateLocalSettings(next: Partial<TrysteroLocalSettings>): Promise<void>;
+  updateLocalSettings(
+    next: Partial<TrysteroLocalSettings>,
+    opts?: { connect?: boolean }
+  ): Promise<void>;
   resetLocalSettings(): Promise<void>;
+  enterRoom(): Promise<void>;
+  leaveRoom(): Promise<void>;
+  openGateModal(): void;
   reconnect(): Promise<void>;
   onStatusChange(cb: (status: TransportStatus) => void): CleanupFn;
   onPeerJoin(cb: (peerId: string) => void): CleanupFn;

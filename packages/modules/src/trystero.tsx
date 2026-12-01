@@ -11,6 +11,7 @@ import {
 import type { AppContext, CleanupFn, ModuleDefinition } from "@moduleth/core";
 import {
   buildJoinRoomOptions,
+  canConnectWithPrivacySettings,
   computeDeterministicRoomId,
   fetchRemoteTurnServers,
   normalizeRelayUrls,
@@ -18,6 +19,7 @@ import {
   resolveRelayOnly,
   resolveRelays,
   sanitizeTurnItem,
+  shouldAutoConnectOnBoot,
 } from "./trystero-helpers.ts";
 import type {
   TransportChannel,
@@ -55,6 +57,9 @@ function loadLocalSettings(storageKey: string): TrysteroLocalSettings {
         : {}),
       ...(typeof parsed.relayOnly === "boolean"
         ? { relayOnly: parsed.relayOnly }
+        : {}),
+      ...(typeof parsed.autoConnect === "boolean"
+        ? { autoConnect: parsed.autoConnect }
         : {}),
     };
   } catch {
@@ -99,7 +104,35 @@ function countOpenSockets(targetRelays: string[]): number {
   }
 }
 
-function createTransportService(ctx: AppContext<TrysteroConfig>): TransportService {
+function summarizeConfiguredTurn(
+  config: TrysteroConfig,
+  local: TrysteroLocalSettings
+): { hasConfiguredTurn: boolean; summary: string } {
+  const ownerStaticCount = Array.isArray(config.turnServers)
+    ? config.turnServers
+        .map(sanitizeTurnItem)
+        .filter((x): x is TurnServerItem => x !== null).length
+    : 0;
+  const hasCredUrl = Boolean(
+    (local.turnCredentialsUrl || config.turnCredentialsUrl || "").trim()
+  );
+  const sources: string[] = [];
+  if (local.turnServers.length > 0) sources.push("Local BYO TURN");
+  if (hasCredUrl) sources.push("TURN Endpoint");
+  if (ownerStaticCount > 0) sources.push("App TURN");
+  return {
+    hasConfiguredTurn: sources.length > 0,
+    summary: sources.join(" + ") || "Direct P2P (STUN)",
+  };
+}
+
+interface InternalTransportService extends TransportService {
+  onGateRequest(cb: () => void): CleanupFn;
+}
+
+function createTransportService(
+  ctx: AppContext<TrysteroConfig>
+): InternalTransportService {
   const roomId = computeDeterministicRoomId(ctx.boot.chainId, ctx.boot.appAddress);
   const storageKey = `moduleth:trystero:${ctx.boot.chainId}:${ctx.boot.appAddress.toLowerCase()}`;
 
@@ -113,34 +146,57 @@ function createTransportService(ctx: AppContext<TrysteroConfig>): TransportServi
   const statusListeners = new Set<(st: TransportStatus) => void>();
   const joinListeners = new Set<(peerId: string) => void>();
   const leaveListeners = new Set<(peerId: string) => void>();
+  const gateListeners = new Set<() => void>();
   const channels = new Map<string, ChannelRecord>();
 
+  const initRelays = resolveRelays(ctx.config, localSettings, defaultRelayUrls);
+  const initTurn = summarizeConfiguredTurn(ctx.config, localSettings);
+
   let currentStatus: TransportStatus = {
-    state: "connecting",
+    state: "gated",
     roomId,
     selfPeerId: "",
     peerIds: [],
-    relays: [],
+    relays: initRelays.relays,
     openRelayCount: 0,
-    relaySource: "default",
+    relaySource: initRelays.source,
     relayOnly: resolveRelayOnly(ctx.config, localSettings),
-    hasTurn: false,
-    turnSourceSummary: "STUN only",
+    hasTurn: initTurn.hasConfiguredTurn,
+    turnSourceSummary: initTurn.summary,
   };
 
   function emitStatus(patch?: Partial<TransportStatus>) {
+    const nextState = patch?.state ?? currentStatus.state;
     currentStatus = {
       ...currentStatus,
       ...patch,
       selfPeerId,
       peerIds: Array.from(peerIds),
-      openRelayCount: countOpenSockets(currentStatus.relays),
+      openRelayCount:
+        nextState === "gated" ? 0 : countOpenSockets(currentStatus.relays),
     };
     for (const cb of statusListeners) {
       try {
         cb(currentStatus);
       } catch {}
     }
+  }
+
+  function refreshStaticMetadata() {
+    const { relays, source: relaySource } = resolveRelays(
+      ctx.config,
+      localSettings,
+      defaultRelayUrls
+    );
+    const relayOnly = resolveRelayOnly(ctx.config, localSettings);
+    const turnMeta = summarizeConfiguredTurn(ctx.config, localSettings);
+    emitStatus({
+      relays,
+      relaySource,
+      relayOnly,
+      hasTurn: turnMeta.hasConfiguredTurn,
+      turnSourceSummary: turnMeta.summary,
+    });
   }
 
   function bindChannelToRoom(rec: ChannelRecord, room: Room) {
@@ -172,6 +228,7 @@ function createTransportService(ctx: AppContext<TrysteroConfig>): TransportServi
       rec.action = null;
     }
     peerIds.clear();
+    selfPeerId = "";
     const prev = currentRoom;
     currentRoom = null;
     if (prev) {
@@ -193,6 +250,36 @@ function createTransportService(ctx: AppContext<TrysteroConfig>): TransportServi
     );
     const relayOnly = resolveRelayOnly(ctx.config, localSettings);
 
+    // Assemble dual BYO TURN servers BEFORE opening any Nostr or WebRTC sockets!
+    const ownerStaticTurn = Array.isArray(ctx.config.turnServers)
+      ? ctx.config.turnServers
+          .map(sanitizeTurnItem)
+          .filter((x): x is TurnServerItem => x !== null)
+      : [];
+    const credUrl =
+      localSettings.turnCredentialsUrl || ctx.config.turnCredentialsUrl || "";
+
+    // Pre-flight guard: never expose signaling/STUN if user requested Relay Mode with 0 TURN sources
+    const preCheck = canConnectWithPrivacySettings({
+      relayOnly,
+      hasAnyTurnConfigured:
+        localSettings.turnServers.length > 0 ||
+        ownerStaticTurn.length > 0 ||
+        Boolean(credUrl.trim()),
+    });
+    if (!preCheck.allowed) {
+      emitStatus({
+        state: "gated",
+        relays,
+        relaySource,
+        relayOnly,
+        hasTurn: false,
+        turnSourceSummary: "TURN required for Relay Mode",
+        lastError: preCheck.reason,
+      });
+      return;
+    }
+
     emitStatus({
       state: isReconnect ? "reconnecting" : "connecting",
       relays,
@@ -201,14 +288,6 @@ function createTransportService(ctx: AppContext<TrysteroConfig>): TransportServi
       lastError: undefined,
     });
 
-    // Assemble dual BYO TURN servers: owner static + remote credential endpoint + user localStorage
-    const ownerStaticTurn = Array.isArray(ctx.config.turnServers)
-      ? ctx.config.turnServers
-          .map(sanitizeTurnItem)
-          .filter((x): x is TurnServerItem => x !== null)
-      : [];
-    const credUrl =
-      localSettings.turnCredentialsUrl || ctx.config.turnCredentialsUrl || "";
     let remoteTurn: TurnServerItem[] = [];
     let turnWarn: string | undefined;
     if (credUrl) {
@@ -231,16 +310,25 @@ function createTransportService(ctx: AppContext<TrysteroConfig>): TransportServi
     if (ownerStaticTurn.length > 0) turnSources.push("App TURN");
 
     const hasTurn = mergedTurn.length > 0;
-    if (relayOnly && !hasTurn) {
-      turnWarn =
-        "Relay-only IP privacy is enabled, but no TURN server is configured. Add a BYO TURN server to connect to peers.";
+    const postFetchCheck = canConnectWithPrivacySettings({
+      relayOnly,
+      hasAnyTurnConfigured: hasTurn,
+    });
+    if (!postFetchCheck.allowed) {
+      emitStatus({
+        state: "gated",
+        hasTurn: false,
+        turnSourceSummary: "TURN unreachable",
+        lastError: turnWarn || postFetchCheck.reason,
+      });
+      return;
     }
 
     if (typeof RTCPeerConnection === "undefined" || typeof WebSocket === "undefined") {
       emitStatus({
         state: "error",
         hasTurn,
-        turnSourceSummary: turnSources.join(" + ") || "STUN only",
+        turnSourceSummary: turnSources.join(" + ") || "Direct P2P (STUN)",
         lastError: "WebRTC or WebSocket unavailable in this environment",
       });
       return;
@@ -311,22 +399,23 @@ function createTransportService(ctx: AppContext<TrysteroConfig>): TransportServi
       emitStatus({
         state: "ready",
         hasTurn,
-        turnSourceSummary: turnSources.join(" + ") || "STUN only",
+        turnSourceSummary: turnSources.join(" + ") || "Direct P2P (STUN)",
         lastError: turnWarn,
       });
     } catch (err) {
       emitStatus({
         state: "error",
         hasTurn,
-        turnSourceSummary: turnSources.join(" + ") || "STUN only",
+        turnSourceSummary: turnSources.join(" + ") || "Direct P2P (STUN)",
         lastError: (err as Error).message,
       });
     }
   }
 
-  // Keep open relay count fresh in header pill
+  // Keep open relay count fresh while connected
   if (typeof window !== "undefined") {
     const timer = window.setInterval(() => {
+      if (currentStatus.state === "gated") return;
       const openNow = countOpenSockets(currentStatus.relays);
       if (openNow !== currentStatus.openRelayCount) {
         emitStatus();
@@ -338,7 +427,10 @@ function createTransportService(ctx: AppContext<TrysteroConfig>): TransportServi
     });
   }
 
-  void connectRoom(false);
+  // Only auto-connect on boot if the user explicitly opted into `autoConnect` on this origin!
+  if (shouldAutoConnectOnBoot(localSettings)) {
+    void connectRoom(false);
+  }
 
   return {
     roomId,
@@ -355,8 +447,14 @@ function createTransportService(ctx: AppContext<TrysteroConfig>): TransportServi
       ...(typeof localSettings.relayOnly === "boolean"
         ? { relayOnly: localSettings.relayOnly }
         : {}),
+      ...(typeof localSettings.autoConnect === "boolean"
+        ? { autoConnect: localSettings.autoConnect }
+        : {}),
     }),
-    async updateLocalSettings(next: Partial<TrysteroLocalSettings>) {
+    async updateLocalSettings(
+      next: Partial<TrysteroLocalSettings>,
+      opts?: { connect?: boolean }
+    ) {
       localSettings = {
         ...localSettings,
         ...next,
@@ -372,12 +470,45 @@ function createTransportService(ctx: AppContext<TrysteroConfig>): TransportServi
             : localSettings.turnServers,
       };
       saveLocalSettings(storageKey, localSettings);
-      await connectRoom(true);
+      const shouldConnect =
+        opts?.connect !== undefined
+          ? opts.connect
+          : currentStatus.state !== "gated";
+      if (shouldConnect) {
+        await connectRoom(currentStatus.state !== "gated");
+      } else {
+        refreshStaticMetadata();
+      }
     },
     async resetLocalSettings() {
+      const wasConnected = currentStatus.state !== "gated";
       clearLocalSettings(storageKey);
       localSettings = { customRelays: [], turnServers: [] };
-      await connectRoom(true);
+      if (wasConnected) {
+        await connectRoom(true);
+      } else {
+        refreshStaticMetadata();
+      }
+    },
+    async enterRoom() {
+      await connectRoom(false);
+    },
+    async leaveRoom() {
+      connectSeq++;
+      await teardownCurrentRoom();
+      refreshStaticMetadata();
+      emitStatus({ state: "gated", lastError: undefined });
+    },
+    openGateModal() {
+      for (const cb of gateListeners) {
+        try {
+          cb();
+        } catch {}
+      }
+    },
+    onGateRequest(cb) {
+      gateListeners.add(cb);
+      return () => gateListeners.delete(cb);
     },
     async reconnect() {
       await connectRoom(true);
@@ -433,17 +564,21 @@ function createTransportService(ctx: AppContext<TrysteroConfig>): TransportServi
   };
 }
 
-function ConnectivityHeaderWidget({
+function ConnectivityHeaderAndGate({
   transport,
   config,
 }: {
-  transport: TransportService;
+  transport: InternalTransportService;
   config: TrysteroConfig;
 }) {
   const [status, setStatus] = useState<TransportStatus>(() =>
     transport.getStatus()
   );
-  const [open, setOpen] = useState(false);
+  const [popoverOpen, setPopoverOpen] = useState(false);
+  const [gateDismissed, setGateDismissed] = useState(false);
+  const [showGateAdvanced, setShowGateAdvanced] = useState(() =>
+    resolveRelayOnly(config, transport.getLocalSettings())
+  );
   const [busy, setBusy] = useState(false);
   const wrapRef = useRef<HTMLDivElement>(null);
 
@@ -467,26 +602,9 @@ function ConnectivityHeaderWidget({
   const [relayOnly, setRelayOnly] = useState<boolean>(() =>
     resolveRelayOnly(config, initialLocal)
   );
-
-  useEffect(() => transport.onStatusChange(setStatus), [transport]);
-
-  useEffect(() => {
-    if (!open) return;
-    const onDocClick = (ev: MouseEvent) => {
-      if (wrapRef.current && !wrapRef.current.contains(ev.target as Node)) {
-        setOpen(false);
-      }
-    };
-    const onKey = (ev: KeyboardEvent) => {
-      if (ev.key === "Escape") setOpen(false);
-    };
-    document.addEventListener("mousedown", onDocClick);
-    document.addEventListener("keydown", onKey);
-    return () => {
-      document.removeEventListener("mousedown", onDocClick);
-      document.removeEventListener("keydown", onKey);
-    };
-  }, [open]);
+  const [autoConnect, setAutoConnect] = useState<boolean>(() =>
+    Boolean(initialLocal.autoConnect)
+  );
 
   function syncDraftFromSaved() {
     const saved = transport.getLocalSettings();
@@ -503,24 +621,70 @@ function ConnectivityHeaderWidget({
     setTurnCredential(firstTurn?.credential || "");
     setTurnCredEndpoint(saved.turnCredentialsUrl || "");
     setRelayOnly(resolveRelayOnly(config, saved));
+    setAutoConnect(Boolean(saved.autoConnect));
   }
 
-  async function handleApply() {
+  useEffect(() => {
+    const unsubStatus = transport.onStatusChange(setStatus);
+    const unsubGate = transport.onGateRequest(() => {
+      syncDraftFromSaved();
+      setGateDismissed(false);
+    });
+    return () => {
+      unsubStatus();
+      unsubGate();
+    };
+  }, [transport]);
+
+  useEffect(() => {
+    if (!popoverOpen) return;
+    const onDocClick = (ev: MouseEvent) => {
+      if (wrapRef.current && !wrapRef.current.contains(ev.target as Node)) {
+        setPopoverOpen(false);
+      }
+    };
+    const onKey = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape") setPopoverOpen(false);
+    };
+    document.addEventListener("mousedown", onDocClick);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onDocClick);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [popoverOpen]);
+
+  const draftTurnItem = sanitizeTurnItem({
+    urls: turnUrl,
+    username: turnUsername,
+    credential: turnCredential,
+  });
+  const ownerHasTurn =
+    (Array.isArray(config.turnServers) && config.turnServers.length > 0) ||
+    Boolean((config.turnCredentialsUrl || "").trim());
+  const draftHasAnyTurn =
+    Boolean(draftTurnItem) ||
+    Boolean(turnCredEndpoint.trim()) ||
+    ownerHasTurn;
+  const relayBlockedWithoutTurn = relayOnly && !draftHasAnyTurn;
+
+  async function saveDraftAndConnect(connectNow: boolean) {
     setBusy(true);
     try {
       const parsedRelays = parseRelayText(relaysText);
-      const turnEntry = sanitizeTurnItem({
-        urls: turnUrl,
-        username: turnUsername,
-        credential: turnCredential,
-      });
-      await transport.updateLocalSettings({
-        customRelays: parsedRelays,
-        turnServers: turnEntry ? [turnEntry] : [],
-        turnCredentialsUrl: turnCredEndpoint.trim() || undefined,
-        relayOnly,
-      });
-      setOpen(false);
+      await transport.updateLocalSettings(
+        {
+          customRelays: parsedRelays,
+          turnServers: draftTurnItem ? [draftTurnItem] : [],
+          turnCredentialsUrl: turnCredEndpoint.trim() || undefined,
+          relayOnly,
+          autoConnect,
+        },
+        { connect: connectNow }
+      );
+      if (connectNow) {
+        setPopoverOpen(false);
+      }
     } finally {
       setBusy(false);
     }
@@ -536,22 +700,38 @@ function ConnectivityHeaderWidget({
     }
   }
 
-  const peerCount = status.peerIds.length;
-  const dotColor =
-    status.state === "error"
-      ? "#ff6b6b"
-      : peerCount > 0
-      ? "#4ade80"
-      : status.openRelayCount > 0
-      ? "#60a5fa"
-      : "#f59e0b";
+  async function handleDisconnect() {
+    setBusy(true);
+    try {
+      await transport.updateLocalSettings({ autoConnect: false }, { connect: false });
+      await transport.leaveRoom();
+      setAutoConnect(false);
+      setPopoverOpen(false);
+      setGateDismissed(true);
+    } finally {
+      setBusy(false);
+    }
+  }
 
-  const pillLabel =
-    status.state === "reconnecting"
-      ? "Reconnecting…"
-      : peerCount === 1
-      ? "1 Peer"
-      : `${peerCount} Peers`;
+  const isGated = status.state === "gated";
+  const peerCount = status.peerIds.length;
+  const dotColor = isGated
+    ? "#8b95ab"
+    : status.state === "error"
+    ? "#ff6b6b"
+    : peerCount > 0
+    ? "#4ade80"
+    : status.openRelayCount > 0
+    ? "#60a5fa"
+    : "#f59e0b";
+
+  const pillLabel = isGated
+    ? "Offline · Join P2P"
+    : status.state === "reconnecting"
+    ? "Reconnecting…"
+    : peerCount === 1
+    ? "1 Peer"
+    : `${peerCount} Peers`;
 
   const inputStyle = {
     width: "100%",
@@ -565,16 +745,186 @@ function ConnectivityHeaderWidget({
     fontSize: "0.78rem",
   };
 
+  function renderSettingsFields() {
+    return (
+      <div style={{ display: "grid", gap: "0.65rem" }}>
+        <label
+          style={{
+            display: "flex",
+            alignItems: "flex-start",
+            gap: "0.45rem",
+            cursor: "pointer",
+            fontSize: "0.76rem",
+            padding: "0.5rem 0.6rem",
+            borderRadius: "0.45rem",
+            border: relayOnly
+              ? "1px solid rgba(91,140,255,0.55)"
+              : "1px solid var(--border)",
+            background: relayOnly
+              ? "rgba(91,140,255,0.1)"
+              : "rgba(255,255,255,0.02)",
+          }}
+        >
+          <input
+            type="checkbox"
+            checked={relayOnly}
+            onChange={(e) => {
+              const checked = (e.target as HTMLInputElement).checked;
+              setRelayOnly(checked);
+              if (checked) setShowGateAdvanced(true);
+            }}
+            style={{ marginTop: "0.15rem" }}
+          />
+          <span>
+            <strong>IP-Privacy Relay Mode</strong> (
+            <code>iceTransportPolicy: "relay"</code> — routes all WebRTC traffic
+            through TURN so peers never see your host/STUN IP)
+          </span>
+        </label>
+
+        <div style={{ display: "grid", gap: "0.4rem" }}>
+          <div
+            style={{
+              fontWeight: 600,
+              fontSize: "0.74rem",
+              color: "var(--muted)",
+            }}
+          >
+            BYO TURN Credentials (Stored Locally in Browser)
+          </div>
+          {config.turnCredentialsUrl && (
+            <div style={{ fontSize: "0.71rem", color: "var(--muted)" }}>
+              App TURN Endpoint:{" "}
+              <code>{config.turnCredentialsUrl.slice(0, 42)}</code>
+            </div>
+          )}
+          <input
+            type="text"
+            value={turnUrl}
+            onInput={(e) => setTurnUrl((e.target as HTMLInputElement).value)}
+            placeholder="turns:turn.example.com:5349"
+            style={inputStyle}
+          />
+          <div style={{ display: "flex", gap: "0.4rem" }}>
+            <input
+              type="text"
+              value={turnUsername}
+              onInput={(e) =>
+                setTurnUsername((e.target as HTMLInputElement).value)
+              }
+              placeholder="TURN username"
+              style={inputStyle}
+            />
+            <input
+              type="password"
+              value={turnCredential}
+              onInput={(e) =>
+                setTurnCredential((e.target as HTMLInputElement).value)
+              }
+              placeholder="TURN credential"
+              style={inputStyle}
+            />
+          </div>
+          <input
+            type="url"
+            value={turnCredEndpoint}
+            onInput={(e) =>
+              setTurnCredEndpoint((e.target as HTMLInputElement).value)
+            }
+            placeholder="Optional https://... TURN credentials JSON URL"
+            style={inputStyle}
+          />
+        </div>
+
+        <div>
+          <label
+            style={{
+              display: "flex",
+              justifyContent: "space-between",
+              marginBottom: "0.25rem",
+              color: "var(--muted)",
+              fontSize: "0.73rem",
+            }}
+          >
+            <span>Local Nostr Relay Overrides (wss:// or ws://)</span>
+            <span>
+              Active:{" "}
+              {status.relaySource === "local"
+                ? "Local"
+                : status.relaySource === "on-chain"
+                ? "Owner On-Chain"
+                : "Default"}
+            </span>
+          </label>
+          <textarea
+            rows={2}
+            value={relaysText}
+            onInput={(e) =>
+              setRelaysText((e.target as HTMLTextAreaElement).value)
+            }
+            placeholder={status.relays.slice(0, 2).join("\n")}
+            style={{ ...inputStyle, resize: "vertical" }}
+          />
+        </div>
+
+        <label
+          style={{
+            display: "flex",
+            alignItems: "center",
+            gap: "0.45rem",
+            cursor: "pointer",
+            fontSize: "0.74rem",
+            color: "var(--muted)",
+          }}
+        >
+          <input
+            type="checkbox"
+            checked={autoConnect}
+            onChange={(e) =>
+              setAutoConnect((e.target as HTMLInputElement).checked)
+            }
+          />
+          <span>Remember settings &amp; auto-connect next time on this app</span>
+        </label>
+
+        {relayBlockedWithoutTurn && (
+          <div
+            style={{
+              padding: "0.45rem 0.6rem",
+              borderRadius: "0.4rem",
+              border: "1px solid rgba(255,155,100,0.45)",
+              background: "rgba(255,155,100,0.1)",
+              color: "#ffc299",
+              fontSize: "0.73rem",
+            }}
+          >
+            Enter a TURN server URL (or credentials endpoint) above before
+            joining in IP-Privacy Relay Mode.
+          </div>
+        )}
+      </div>
+    );
+  }
+
   return (
     <div ref={wrapRef} style={{ position: "relative" }}>
       <button
         type="button"
         class="mth-btn"
         onClick={() => {
-          if (!open) syncDraftFromSaved();
-          setOpen(!open);
+          syncDraftFromSaved();
+          if (isGated) {
+            setGateDismissed(false);
+            setPopoverOpen(false);
+          } else {
+            setPopoverOpen(!popoverOpen);
+          }
         }}
-        title={`Room ${status.roomId} · ${status.openRelayCount}/${status.relays.length} relays open`}
+        title={
+          isGated
+            ? "P2P is offline (0 sockets open). Click to review privacy settings and join."
+            : `Room ${status.roomId} · ${status.openRelayCount}/${status.relays.length} relays open · ${status.turnSourceSummary}`
+        }
         style={{
           display: "inline-flex",
           alignItems: "center",
@@ -594,7 +944,7 @@ function ConnectivityHeaderWidget({
           }}
         />
         <span>{pillLabel}</span>
-        {status.relayOnly && (
+        {!isGated && status.relayOnly && (
           <span
             style={{
               fontSize: "0.68rem",
@@ -609,13 +959,177 @@ function ConnectivityHeaderWidget({
         )}
       </button>
 
-      {open && (
+      {/* Pre-Connection Click-to-Enter P2P Privacy Gate (keeps top header uncovered) */}
+      {isGated && !gateDismissed && (
+        <div
+          style={{
+            position: "fixed",
+            left: 0,
+            right: 0,
+            bottom: 0,
+            top: "3.35rem",
+            background: "rgba(8, 10, 16, 0.82)",
+            backdropFilter: "blur(4px)",
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "center",
+            padding: "1rem",
+            zIndex: 40,
+          }}
+        >
+          <div
+            style={{
+              width: "min(480px, 95vw)",
+              maxHeight: "calc(100vh - 5.5rem)",
+              overflowY: "auto",
+              background: "var(--panel)",
+              border: "1px solid var(--border)",
+              borderRadius: "0.75rem",
+              boxShadow: "0 18px 48px rgba(0,0,0,0.55)",
+              padding: "1.15rem 1.25rem",
+              fontSize: "0.82rem",
+              display: "grid",
+              gap: "0.8rem",
+            }}
+          >
+            <div>
+              <div
+                style={{
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: "0.35rem",
+                  fontSize: "0.7rem",
+                  padding: "0.18rem 0.5rem",
+                  borderRadius: "999px",
+                  border: "1px solid rgba(91,140,255,0.35)",
+                  background: "rgba(91,140,255,0.1)",
+                  color: "#9ec0ff",
+                  marginBottom: "0.45rem",
+                }}
+              >
+                Zero Connections Open Yet
+              </div>
+              <h2 style={{ margin: "0 0 0.35rem", fontSize: "1.06rem" }}>
+                Ready to Join P2P Room?
+              </h2>
+              <p
+                style={{
+                  margin: 0,
+                  color: "var(--muted)",
+                  lineHeight: 1.48,
+                  fontSize: "0.8rem",
+                }}
+              >
+                This space uses serverless <strong>WebRTC + Nostr</strong>{" "}
+                signaling. By default, direct P2P connections allow peers in the
+                same room (and signaling relays) to see your network IP —{" "}
+                <strong>
+                  especially important if you link a <code>0x</code> wallet
+                </strong>
+                . Use a VPN or configure{" "}
+                <strong>IP-Privacy Relay Mode (TURN)</strong> below before
+                connecting.
+              </p>
+            </div>
+
+            {status.lastError && (
+              <div
+                style={{
+                  padding: "0.45rem 0.6rem",
+                  borderRadius: "0.4rem",
+                  border: "1px solid rgba(255,155,100,0.45)",
+                  background: "rgba(255,155,100,0.1)",
+                  color: "#ffc299",
+                  fontSize: "0.74rem",
+                }}
+              >
+                {status.lastError}
+              </div>
+            )}
+
+            <div>
+              <button
+                type="button"
+                class="mth-btn"
+                onClick={() => setShowGateAdvanced(!showGateAdvanced)}
+                style={{ width: "100%", textAlign: "left" }}
+              >
+                {showGateAdvanced ? "▾" : "▸"} Configure IP-Privacy Relay Mode
+                (TURN) &amp; Nostr Relays
+              </button>
+              {showGateAdvanced && (
+                <div style={{ marginTop: "0.65rem" }}>
+                  {renderSettingsFields()}
+                </div>
+              )}
+              {!showGateAdvanced && (
+                <label
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    gap: "0.45rem",
+                    cursor: "pointer",
+                    fontSize: "0.75rem",
+                    color: "var(--muted)",
+                    marginTop: "0.55rem",
+                  }}
+                >
+                  <input
+                    type="checkbox"
+                    checked={autoConnect}
+                    onChange={(e) =>
+                      setAutoConnect((e.target as HTMLInputElement).checked)
+                    }
+                  />
+                  <span>Auto-connect next time on this app origin</span>
+                </label>
+              )}
+            </div>
+
+            <div
+              style={{
+                display: "flex",
+                justifyContent: "space-between",
+                alignItems: "center",
+                gap: "0.5rem",
+                paddingTop: "0.2rem",
+              }}
+            >
+              <button
+                type="button"
+                class="mth-btn"
+                disabled={busy}
+                onClick={() => setGateDismissed(true)}
+                title="Browse local/on-chain tabs or Manage App without opening any P2P sockets"
+              >
+                Stay Offline
+              </button>
+              <button
+                type="button"
+                class="mth-btn pri"
+                disabled={busy || relayBlockedWithoutTurn}
+                onClick={() => void saveDraftAndConnect(true)}
+                style={{ padding: "0.45rem 1rem" }}
+              >
+                {busy
+                  ? "Connecting…"
+                  : relayOnly
+                  ? "Enter via TURN Relay →"
+                  : "Enter P2P Room →"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Connected Settings & Disconnect Popover */}
+      {!isGated && popoverOpen && (
         <div
           style={{
             position: "absolute",
             right: 0,
             top: "calc(100% + 0.45rem)",
-            width: "min(380px, 92vw)",
+            width: "min(390px, 92vw)",
             background: "var(--panel)",
             border: "1px solid var(--border)",
             borderRadius: "0.65rem",
@@ -682,150 +1196,43 @@ function ConnectivityHeaderWidget({
             </div>
           )}
 
-          <div style={{ marginBottom: "0.7rem" }}>
-            <label
-              style={{
-                display: "flex",
-                justifyContent: "space-between",
-                marginBottom: "0.25rem",
-                color: "var(--muted)",
-                fontSize: "0.73rem",
-              }}
-            >
-              <span>Local Nostr Relay Overrides (wss://)</span>
-              <span>
-                Active:{" "}
-                {status.relaySource === "local"
-                  ? "Local"
-                  : status.relaySource === "on-chain"
-                  ? "Owner On-Chain"
-                  : "Default"}
-              </span>
-            </label>
-            <textarea
-              rows={2}
-              value={relaysText}
-              onInput={(e) =>
-                setRelaysText((e.target as HTMLTextAreaElement).value)
-              }
-              placeholder={status.relays.slice(0, 2).join("\n")}
-              style={{ ...inputStyle, resize: "vertical" }}
-            />
-          </div>
-
-          <div
-            style={{
-              borderTop: "1px solid var(--border)",
-              paddingTop: "0.65rem",
-              marginBottom: "0.7rem",
-              display: "grid",
-              gap: "0.42rem",
-            }}
-          >
-            <div style={{ fontWeight: 600, fontSize: "0.76rem" }}>
-              BYO TURN &amp; IP Privacy (Stored Locally)
-            </div>
-            {config.turnCredentialsUrl && (
-              <div style={{ fontSize: "0.71rem", color: "var(--muted)" }}>
-                App TURN Endpoint:{" "}
-                <code>{config.turnCredentialsUrl.slice(0, 42)}</code>
-              </div>
-            )}
-            <input
-              type="text"
-              value={turnUrl}
-              onInput={(e) => setTurnUrl((e.target as HTMLInputElement).value)}
-              placeholder="turns:turn.example.com:5349"
-              style={inputStyle}
-            />
-            <div style={{ display: "flex", gap: "0.4rem" }}>
-              <input
-                type="text"
-                value={turnUsername}
-                onInput={(e) =>
-                  setTurnUsername((e.target as HTMLInputElement).value)
-                }
-                placeholder="TURN username"
-                style={inputStyle}
-              />
-              <input
-                type="password"
-                value={turnCredential}
-                onInput={(e) =>
-                  setTurnCredential((e.target as HTMLInputElement).value)
-                }
-                placeholder="TURN credential"
-                style={inputStyle}
-              />
-            </div>
-            <input
-              type="url"
-              value={turnCredEndpoint}
-              onInput={(e) =>
-                setTurnCredEndpoint((e.target as HTMLInputElement).value)
-              }
-              placeholder="Optional https://... TURN credentials JSON URL"
-              style={inputStyle}
-            />
-            <label
-              style={{
-                display: "flex",
-                alignItems: "flex-start",
-                gap: "0.45rem",
-                marginTop: "0.2rem",
-                cursor: "pointer",
-                fontSize: "0.75rem",
-              }}
-            >
-              <input
-                type="checkbox"
-                checked={relayOnly}
-                onChange={(e) =>
-                  setRelayOnly((e.target as HTMLInputElement).checked)
-                }
-                style={{ marginTop: "0.15rem" }}
-              />
-              <span>
-                <strong>IP-Privacy Relay Mode</strong> (
-                <code>iceTransportPolicy: "relay"</code> — hides host/STUN IPs
-                via TURN)
-              </span>
-            </label>
-          </div>
+          {renderSettingsFields()}
 
           <div
             style={{
               display: "flex",
               justifyContent: "space-between",
-              gap: "0.5rem",
+              gap: "0.4rem",
+              marginTop: "0.75rem",
+              flexWrap: "wrap",
             }}
           >
-            <button
-              type="button"
-              class="mth-btn"
-              disabled={busy}
-              onClick={handleReset}
-            >
-              Reset Local
-            </button>
-            <div style={{ display: "flex", gap: "0.4rem" }}>
+            <div style={{ display: "flex", gap: "0.35rem" }}>
               <button
                 type="button"
                 class="mth-btn"
                 disabled={busy}
-                onClick={() => setOpen(false)}
+                onClick={() => void handleDisconnect()}
               >
-                Close
+                Disconnect
               </button>
               <button
                 type="button"
-                class="mth-btn pri"
+                class="mth-btn"
                 disabled={busy}
-                onClick={handleApply}
+                onClick={() => void handleReset()}
               >
-                {busy ? "Applying…" : "Save & Reconnect"}
+                Reset
               </button>
             </div>
+            <button
+              type="button"
+              class="mth-btn pri"
+              disabled={busy || relayBlockedWithoutTurn}
+              onClick={() => void saveDraftAndConnect(true)}
+            >
+              {busy ? "Applying…" : "Save & Reconnect"}
+            </button>
           </div>
         </div>
       )}
@@ -833,7 +1240,7 @@ function ConnectivityHeaderWidget({
   );
 }
 
-let singletonTransport: TransportService | null = null;
+let singletonTransport: InternalTransportService | null = null;
 
 const trysteroModule: ModuleDefinition<TrysteroConfig> = {
   id: "official/trystero",
@@ -846,9 +1253,11 @@ const trysteroModule: ModuleDefinition<TrysteroConfig> = {
   slots: {
     header(el, ctx) {
       const svc =
-        ctx.services.use<TransportService>("transport") || singletonTransport;
+        (ctx.services.use<TransportService>(
+          "transport"
+        ) as InternalTransportService) || singletonTransport;
       if (!svc) return;
-      render(<ConnectivityHeaderWidget transport={svc} config={ctx.config} />, el);
+      render(<ConnectivityHeaderAndGate transport={svc} config={ctx.config} />, el);
       return () => render(null, el);
     },
   },

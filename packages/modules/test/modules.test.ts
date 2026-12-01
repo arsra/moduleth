@@ -13,10 +13,12 @@ import {
 } from "../../ethfs-utils/src/index.ts";
 import {
   buildJoinRoomOptions,
+  canConnectWithPrivacySettings,
   computeDeterministicRoomId,
   parseTurnCredentialsPayload,
   resolveRelayOnly,
   resolveRelays,
+  shouldAutoConnectOnBoot,
 } from "../src/trystero-helpers.ts";
 import {
   createChatStore,
@@ -236,6 +238,9 @@ function createInMemoryMesh(roomId: string) {
       getLocalSettings: () => ({ customRelays: [], turnServers: [] }),
       async updateLocalSettings() {},
       async resetLocalSettings() {},
+      async enterRoom() {},
+      async leaveRoom() {},
+      openGateModal() {},
       async reconnect() {},
       onStatusChange: (cb) => {
         cb(dummyStatus);
@@ -343,6 +348,26 @@ assert.deepEqual(parsedTurn, [
 ]);
 
 assert.equal(resolveRelayOnly({ defaultRelayOnly: false }, { customRelays: [], turnServers: [], relayOnly: true }), true);
+assert.equal(shouldAutoConnectOnBoot({ customRelays: [], turnServers: [] }), false);
+assert.equal(
+  shouldAutoConnectOnBoot({ customRelays: [], turnServers: [], autoConnect: true }),
+  true
+);
+assert.equal(
+  canConnectWithPrivacySettings({ relayOnly: true, hasAnyTurnConfigured: false })
+    .allowed,
+  false
+);
+assert.equal(
+  canConnectWithPrivacySettings({ relayOnly: true, hasAnyTurnConfigured: true })
+    .allowed,
+  true
+);
+assert.equal(
+  canConnectWithPrivacySettings({ relayOnly: false, hasAnyTurnConfigured: false })
+    .allowed,
+  true
+);
 const relayRoomOpts = buildJoinRoomOptions({
   relays: ["wss://relay.damus.io"],
   turnServers: parsedTurn,

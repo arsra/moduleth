@@ -142,6 +142,24 @@ export function resolveRelayOnly(
   return Boolean(config.defaultRelayOnly);
 }
 
+export function shouldAutoConnectOnBoot(local: TrysteroLocalSettings): boolean {
+  return local.autoConnect === true;
+}
+
+export function canConnectWithPrivacySettings(params: {
+  relayOnly: boolean;
+  hasAnyTurnConfigured: boolean;
+}): { allowed: boolean; reason?: string } {
+  if (params.relayOnly && !params.hasAnyTurnConfigured) {
+    return {
+      allowed: false,
+      reason:
+        "IP-Privacy Relay Mode requires a TURN server. Add a BYO TURN server or credentials URL before connecting so your IP is never exposed.",
+    };
+  }
+  return { allowed: true };
+}
+
 export function buildJoinRoomOptions(params: {
   relays: string[];
   turnServers: TurnServerItem[];

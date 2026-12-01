@@ -78,8 +78,10 @@ function ChatView({
   }
 
   const isEphemeral = store.historyMode === "ephemeral";
+  const isGated = status.state === "gated";
   const ownerLower = ctx.boot.owner.toLowerCase();
   const myPubKey = ctx.identity.sessionPubKey;
+  const hasLinkedWallet = Boolean(ctx.identity.delegation);
 
   return (
     <div
@@ -126,7 +128,9 @@ function ChatView({
               : `P2P Sync · Max ${store.maxMessages}`}
           </span>
           <span style={{ color: "var(--muted)" }}>
-            {status.peerIds.length === 0
+            {isGated
+              ? "Offline · Zero P2P connections open"
+              : status.peerIds.length === 0
               ? "Waiting for peers on Nostr relays…"
               : `${status.peerIds.length} WebRTC ${
                   status.peerIds.length === 1 ? "peer" : "peers"
@@ -134,8 +138,17 @@ function ChatView({
           </span>
         </div>
 
-        {!isEphemeral && (
-          <div style={{ display: "flex", gap: "0.4rem" }}>
+        <div style={{ display: "flex", gap: "0.4rem" }}>
+          {isGated && (
+            <button
+              type="button"
+              class="mth-btn pri"
+              onClick={() => transport.openGateModal()}
+            >
+              Join P2P Room
+            </button>
+          )}
+          {!isEphemeral && !isGated && (
             <button
               type="button"
               class="mth-btn"
@@ -145,18 +158,18 @@ function ChatView({
             >
               Sync Peers
             </button>
-            {messages.length > 0 && (
-              <button
-                type="button"
-                class="mth-btn"
-                onClick={() => void store.clearHistory()}
-                title="Clear local IndexedDB history in this browser"
-              >
-                Clear Local
-              </button>
-            )}
-          </div>
-        )}
+          )}
+          {!isEphemeral && messages.length > 0 && (
+            <button
+              type="button"
+              class="mth-btn"
+              onClick={() => void store.clearHistory()}
+              title="Clear local IndexedDB history in this browser"
+            >
+              Clear Local
+            </button>
+          )}
+        </div>
       </div>
 
       {ctx.config.welcomeBanner && (
@@ -309,6 +322,19 @@ function ChatView({
           padding: "0.75rem 1rem",
         }}
       >
+        {!isGated && hasLinkedWallet && !status.relayOnly && (
+          <div
+            style={{
+              color: "var(--muted)",
+              fontSize: "0.72rem",
+              marginBottom: "0.45rem",
+            }}
+          >
+            Note: <code>0x</code> wallet linked over Direct P2P — room peers can
+            see your network IP unless a VPN or{" "}
+            <strong>IP-Privacy Relay Mode</strong> is enabled.
+          </div>
+        )}
         {errMsg && (
           <div
             style={{
@@ -329,6 +355,7 @@ function ChatView({
         >
           <textarea
             rows={1}
+            disabled={isGated}
             value={draft}
             onInput={(e) => setDraft((e.target as HTMLTextAreaElement).value)}
             onKeyDown={(e) => {
@@ -337,7 +364,11 @@ function ChatView({
                 void handleSend();
               }
             }}
-            placeholder={`Message as ${ctx.identity.getDisplayName()}…`}
+            placeholder={
+              isGated
+                ? "Join the P2P room first to send messages…"
+                : `Message as ${ctx.identity.getDisplayName()}…`
+            }
             style={{
               flex: 1,
               resize: "none",
@@ -350,17 +381,29 @@ function ChatView({
               fontSize: "0.86rem",
               minHeight: "2.25rem",
               maxHeight: "7rem",
+              opacity: isGated ? 0.6 : 1,
             }}
           />
-          <button
-            type="button"
-            class="mth-btn pri"
-            disabled={sending || !draft.trim()}
-            onClick={() => void handleSend()}
-            style={{ padding: "0.52rem 0.95rem" }}
-          >
-            {sending ? "Signing…" : "Send"}
-          </button>
+          {isGated ? (
+            <button
+              type="button"
+              class="mth-btn pri"
+              onClick={() => transport.openGateModal()}
+              style={{ padding: "0.52rem 0.95rem" }}
+            >
+              Join P2P
+            </button>
+          ) : (
+            <button
+              type="button"
+              class="mth-btn pri"
+              disabled={sending || !draft.trim()}
+              onClick={() => void handleSend()}
+              style={{ padding: "0.52rem 0.95rem" }}
+            >
+              {sending ? "Signing…" : "Send"}
+            </button>
+          )}
         </div>
       </div>
     </div>
