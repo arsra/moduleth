@@ -132,6 +132,110 @@ export const moduleRegistryAbi = [
       },
     ],
   },
+  {
+    type: "function",
+    name: "getModuleVersion",
+    stateMutability: "view",
+    inputs: [
+      { name: "moduleId", type: "bytes32" },
+      { name: "version", type: "uint32" },
+    ],
+    outputs: [
+      {
+        name: "record",
+        type: "tuple",
+        components: [
+          { name: "moduleId", type: "bytes32" },
+          { name: "version", type: "uint32" },
+          { name: "namespace", type: "string" },
+          { name: "slug", type: "string" },
+          { name: "kind", type: "uint8" },
+          { name: "label", type: "string" },
+          { name: "entrySpecifier", type: "string" },
+          { name: "manifestEthfsFile", type: "string" },
+          { name: "provides", type: "bytes32[]" },
+          { name: "requires", type: "bytes32[]" },
+          { name: "extension", type: "address" },
+          { name: "official", type: "bool" },
+          { name: "publisher", type: "address" },
+          { name: "publishedAt", type: "uint64" },
+          {
+            name: "assets",
+            type: "tuple[]",
+            components: [
+              { name: "routePath", type: "string" },
+              { name: "ethfsFilename", type: "string" },
+              { name: "contentType", type: "string" },
+              { name: "gzipped", type: "bool" },
+            ],
+          },
+          {
+            name: "imports",
+            type: "tuple[]",
+            components: [
+              { name: "specifier", type: "string" },
+              { name: "routePath", type: "string" },
+            ],
+          },
+        ],
+      },
+    ],
+  },
+  {
+    type: "function",
+    name: "validateComposition",
+    stateMutability: "view",
+    inputs: [
+      {
+        name: "modules",
+        type: "tuple[]",
+        components: [
+          { name: "moduleId", type: "bytes32" },
+          { name: "version", type: "uint32" },
+        ],
+      },
+    ],
+    outputs: [
+      {
+        name: "records",
+        type: "tuple[]",
+        components: [
+          { name: "moduleId", type: "bytes32" },
+          { name: "version", type: "uint32" },
+          { name: "namespace", type: "string" },
+          { name: "slug", type: "string" },
+          { name: "kind", type: "uint8" },
+          { name: "label", type: "string" },
+          { name: "entrySpecifier", type: "string" },
+          { name: "manifestEthfsFile", type: "string" },
+          { name: "provides", type: "bytes32[]" },
+          { name: "requires", type: "bytes32[]" },
+          { name: "extension", type: "address" },
+          { name: "official", type: "bool" },
+          { name: "publisher", type: "address" },
+          { name: "publishedAt", type: "uint64" },
+          {
+            name: "assets",
+            type: "tuple[]",
+            components: [
+              { name: "routePath", type: "string" },
+              { name: "ethfsFilename", type: "string" },
+              { name: "contentType", type: "string" },
+              { name: "gzipped", type: "bool" },
+            ],
+          },
+          {
+            name: "imports",
+            type: "tuple[]",
+            components: [
+              { name: "specifier", type: "string" },
+              { name: "routePath", type: "string" },
+            ],
+          },
+        ],
+      },
+    ],
+  },
 ] as const;
 
 export const modulethFactoryAbi = [
@@ -341,6 +445,27 @@ export const modulethAppAbi = [
     stateMutability: "view",
     inputs: [],
     outputs: [{ name: "", type: "string" }],
+  },
+  {
+    type: "function",
+    name: "moduleConfigs",
+    stateMutability: "view",
+    inputs: [{ name: "moduleId", type: "bytes32" }],
+    outputs: [{ name: "", type: "string" }],
+  },
+  {
+    type: "function",
+    name: "setTitle",
+    stateMutability: "nonpayable",
+    inputs: [{ name: "newTitle", type: "string" }],
+    outputs: [],
+  },
+  {
+    type: "function",
+    name: "transferOwnership",
+    stateMutability: "nonpayable",
+    inputs: [{ name: "newOwner", type: "address" }],
+    outputs: [],
   },
   {
     type: "function",

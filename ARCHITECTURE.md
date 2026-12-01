@@ -12,11 +12,11 @@ A maximally on-chain, composable web application protocol where feature bundles 
   - `@moduleth/ethfs-utils` chunker/uploader + local Anvil `FileStore` (`0xFe1411d6864592549AdE050215482e4385dFa0FB`)
   - `@moduleth/core` (`5.0 KB` gzipped Host Kernel: UI slots, service container, EIP-6963 multi-wallet discovery, instant WebCrypto guest key + zero-RPC EIP-712 wallet delegation) + `official/inspector` (`1.3 KB` gzipped Preact module)
   - `@moduleth/web-host` (subdomain-isolated `<0xAddr>.<chainId>.localhost` + path fallback ERC-5219 gateway + 1-click ERC-8244 `.html` export) + one-command local spine (`pnpm dev:spine` & `pnpm verify:spine`)
-- [ ] **Milestone 2 — The Standard Template (`trystero` + `chat` + `admin`)** *(Next Up)*
-  - `official/trystero` (`trystero/nostr` signaling, `CAP_TRANSPORT` capability so on-chain CSP permits `wss:`/`https:` signaling, deterministic room ID, dual BYO TURN + `relay` IP-privacy mode)
-  - `official/chat` (signed guest/wallet envelopes, creation/owner-configurable `p2p-sync` vs `ephemeral` history via `IndexedDB` + bounded catch-up sync)
-  - `official/admin` (owner-only lazy-loaded drawer: edit module configs, add/remove/upgrade modules, call `freeze()` or zero-owner `renounceAndFreeze()`)
-- [ ] **Milestone 3 — Rich Add-On Official Modules (`automerge` + `whiteboard` + `board` + `rpc`)**
+- [x] **Milestone 2 — The Standard Template (`trystero` + `chat` + `admin`)** *(Completed)*
+  - `official/trystero` (`4.9 KB` gzipped + shared `vendor/trystero-nostr@1.js` chunk: `trystero/nostr` signaling, `CAP_TRANSPORT` capability so on-chain CSP permits `wss:`/`https:` signaling, deterministic room ID `moduleth:<chainId>:<appAddress>`, header connectivity pill + settings popover, owner on-chain & user `localStorage` relay overrides, dual BYO TURN + `relay` IP-privacy mode)
+  - `official/chat` (`4.2 KB` gzipped + `official/chat@1.manifest.json` schema: zero-RPC signed WebCrypto guest & EIP-712 wallet envelopes, creation/owner-configurable `p2p-sync` vs `ephemeral` history via `IndexedDB` + bounded catch-up sync)
+  - `official/admin` (`6.3 KB` gzipped owner-only lazy-loaded drawer: edit title, schema-driven & raw JSON module configs reading `/manifests/...`, add/remove/upgrade modules from `ModuleRegistry` with pre-flight `validateComposition`, call `freeze()` or zero-owner `renounceAndFreeze()`)
+- [ ] **Milestone 3 — Rich Add-On Official Modules (`automerge` + `whiteboard` + `board` + `rpc`)** *(Next Up)*
   - Package `@automerge/automerge` WASM + JS into EthFS (`application/wasm` + `Content-Encoding: gzip`; `CAP_CRDT` / `application/wasm` unlocks `'wasm-unsafe-eval'` in on-chain CSP)
   - `official/automerge` shared CRDT-over-Trystero binary sync service (`Uint8Array` action channel + `IndexedDB` snapshots)
   - `official/whiteboard` collaborative canvas backed by an Automerge document

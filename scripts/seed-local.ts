@@ -85,7 +85,7 @@ export async function seedLocal(rpcUrl = "http://127.0.0.1:8545") {
     });
   }
 
-  // 3. Deploy ModuleRegistry, BoardExtension, and ModulethFactory
+  // 3. Deploy ModuleRegistry, BoardExtension, ModulethRenderer, ModulethApp, and ModulethFactory
   async function deployContract(artifactRel: string, argsEncoded: Hex = "0x") {
     const bytecode = readFoundryArtifactBytecode(artifactRel);
     const hash = await walletClient.sendTransaction({
@@ -134,27 +134,70 @@ export async function seedLocal(rpcUrl = "http://127.0.0.1:8545") {
     ])
   );
 
-  // 4. Upload built gzipped ESM bundles to EthFS FileStore
-  const assetsToUpload = [
+  // 4. Upload built gzipped ESM bundles + UTF-8 JSON manifests to canonical EthFS FileStore
+  const assetsToUpload: Array<{
+    filename: string;
+    diskPath: string;
+    contentType: string;
+    contentEncoding?: string;
+  }> = [
     {
       filename: "vendor/preact@10.js.gz",
       diskPath: resolve(rootDir, "packages/core/dist/preact.js.gz"),
       contentType: "application/javascript",
+      contentEncoding: "gzip",
     },
     {
       filename: "vendor/eth-crypto@1.js.gz",
       diskPath: resolve(rootDir, "packages/core/dist/eth-crypto.js.gz"),
       contentType: "application/javascript",
+      contentEncoding: "gzip",
+    },
+    {
+      filename: "vendor/trystero-nostr@1.js.gz",
+      diskPath: resolve(rootDir, "packages/modules/dist/trystero-nostr.js.gz"),
+      contentType: "application/javascript",
+      contentEncoding: "gzip",
     },
     {
       filename: "official/core@1.js.gz",
       diskPath: resolve(rootDir, "packages/core/dist/core.js.gz"),
       contentType: "application/javascript",
+      contentEncoding: "gzip",
+    },
+    {
+      filename: "official/admin@1.js.gz",
+      diskPath: resolve(rootDir, "packages/modules/dist/admin.js.gz"),
+      contentType: "application/javascript",
+      contentEncoding: "gzip",
+    },
+    {
+      filename: "official/trystero@1.js.gz",
+      diskPath: resolve(rootDir, "packages/modules/dist/trystero.js.gz"),
+      contentType: "application/javascript",
+      contentEncoding: "gzip",
+    },
+    {
+      filename: "official/trystero@1.manifest.json",
+      diskPath: resolve(rootDir, "packages/modules/dist/trystero.manifest.json"),
+      contentType: "application/json",
+    },
+    {
+      filename: "official/chat@1.js.gz",
+      diskPath: resolve(rootDir, "packages/modules/dist/chat.js.gz"),
+      contentType: "application/javascript",
+      contentEncoding: "gzip",
+    },
+    {
+      filename: "official/chat@1.manifest.json",
+      diskPath: resolve(rootDir, "packages/modules/dist/chat.manifest.json"),
+      contentType: "application/json",
     },
     {
       filename: "official/inspector@1.js.gz",
       diskPath: resolve(rootDir, "packages/modules/dist/inspector.js.gz"),
       contentType: "application/javascript",
+      contentEncoding: "gzip",
     },
   ];
 
@@ -167,100 +210,209 @@ export async function seedLocal(rpcUrl = "http://127.0.0.1:8545") {
       filename: item.filename,
       data: bytes,
       contentType: item.contentType,
-      contentEncoding: "gzip",
+      contentEncoding: item.contentEncoding,
     });
   }
 
-  // 5. Register official/core and official/inspector in ModuleRegistry
+  // 5. Register official modules in ModuleRegistry
   const capKernel = computeCapabilityId("kernel");
+  const capTransport = computeCapabilityId("transport");
   const zeroAddress = "0x0000000000000000000000000000000000000000" as Address;
 
-  const coreTx = await walletClient.writeContract({
-    address: registry,
-    abi: moduleRegistryAbi,
-    functionName: "publishModule",
-    args: [
-      {
-        namespace: "official",
-        slug: "core",
-        kind: 0, // Kernel
-        label: "Core Host Kernel",
-        entrySpecifier: "@moduleth/core",
-        manifestEthfsFile: "",
-        provides: [capKernel],
-        requires: [],
-        extension: zeroAddress,
-        assets: [
-          {
-            routePath: "modules/official/core@1.js",
-            ethfsFilename: "official/core@1.js.gz",
-            contentType: "application/javascript",
-            gzipped: true,
-          },
-          {
-            routePath: "vendor/eth-crypto@1.js",
-            ethfsFilename: "vendor/eth-crypto@1.js.gz",
-            contentType: "application/javascript",
-            gzipped: true,
-          },
-        ],
-        imports: [
-          { specifier: "@moduleth/core", routePath: "modules/official/core@1.js" },
-          { specifier: "@moduleth/eth-crypto", routePath: "vendor/eth-crypto@1.js" },
-        ],
-      },
-    ],
-  });
-  await publicClient.waitForTransactionReceipt({ hash: coreTx });
+  const preactAsset = {
+    routePath: "vendor/preact@10.js",
+    ethfsFilename: "vendor/preact@10.js.gz",
+    contentType: "application/javascript",
+    gzipped: true,
+  };
+  const preactImports = [
+    { specifier: "preact", routePath: "vendor/preact@10.js" },
+    { specifier: "preact/hooks", routePath: "vendor/preact@10.js" },
+    { specifier: "preact/jsx-runtime", routePath: "vendor/preact@10.js" },
+  ];
 
-  const inspectorTx = await walletClient.writeContract({
-    address: registry,
-    abi: moduleRegistryAbi,
-    functionName: "publishModule",
-    args: [
+  async function publish(
+    input: Parameters<typeof walletClient.writeContract>[0]["args"] extends readonly [
+      infer T,
+    ]
+      ? T
+      : never
+  ) {
+    const tx = await walletClient.writeContract({
+      address: registry,
+      abi: moduleRegistryAbi,
+      functionName: "publishModule",
+      args: [input as never],
+    });
+    await publicClient.waitForTransactionReceipt({ hash: tx });
+  }
+
+  // 5a. official/core (Kernel)
+  await publish({
+    namespace: "official",
+    slug: "core",
+    kind: 0, // Kernel
+    label: "Core Host Kernel",
+    entrySpecifier: "@moduleth/core",
+    manifestEthfsFile: "",
+    provides: [capKernel],
+    requires: [],
+    extension: zeroAddress,
+    assets: [
       {
-        namespace: "official",
-        slug: "inspector",
-        kind: 2, // Tab
-        label: "Inspector",
-        entrySpecifier: "@moduleth/inspector",
-        manifestEthfsFile: "",
-        provides: [],
-        requires: [],
-        extension: zeroAddress,
-        assets: [
-          {
-            routePath: "vendor/preact@10.js",
-            ethfsFilename: "vendor/preact@10.js.gz",
-            contentType: "application/javascript",
-            gzipped: true,
-          },
-          {
-            routePath: "modules/official/inspector@1.js",
-            ethfsFilename: "official/inspector@1.js.gz",
-            contentType: "application/javascript",
-            gzipped: true,
-          },
-        ],
-        imports: [
-          { specifier: "preact", routePath: "vendor/preact@10.js" },
-          { specifier: "preact/hooks", routePath: "vendor/preact@10.js" },
-          { specifier: "preact/jsx-runtime", routePath: "vendor/preact@10.js" },
-          {
-            specifier: "@moduleth/inspector",
-            routePath: "modules/official/inspector@1.js",
-          },
-        ],
+        routePath: "modules/official/core@1.js",
+        ethfsFilename: "official/core@1.js.gz",
+        contentType: "application/javascript",
+        gzipped: true,
+      },
+      {
+        routePath: "vendor/eth-crypto@1.js",
+        ethfsFilename: "vendor/eth-crypto@1.js.gz",
+        contentType: "application/javascript",
+        gzipped: true,
+      },
+    ],
+    imports: [
+      { specifier: "@moduleth/core", routePath: "modules/official/core@1.js" },
+      { specifier: "@moduleth/eth-crypto", routePath: "vendor/eth-crypto@1.js" },
+    ],
+  });
+
+  // 5b. official/admin (Implicit Owner Drawer Service)
+  await publish({
+    namespace: "official",
+    slug: "admin",
+    kind: 1, // Service (lazy-loaded via boot.adminEntry when owner clicks Manage App)
+    label: "Owner Admin Drawer",
+    entrySpecifier: "@moduleth/admin",
+    manifestEthfsFile: "",
+    provides: [],
+    requires: [],
+    extension: zeroAddress,
+    assets: [
+      preactAsset,
+      {
+        routePath: "modules/official/admin@1.js",
+        ethfsFilename: "official/admin@1.js.gz",
+        contentType: "application/javascript",
+        gzipped: true,
+      },
+    ],
+    imports: [
+      ...preactImports,
+      { specifier: "@moduleth/admin", routePath: "modules/official/admin@1.js" },
+    ],
+  });
+
+  // 5c. official/trystero (P2P WebRTC/Nostr Transport Service)
+  await publish({
+    namespace: "official",
+    slug: "trystero",
+    kind: 1, // Service
+    label: "Trystero Connectivity",
+    entrySpecifier: "@moduleth/trystero",
+    manifestEthfsFile: "official/trystero@1.manifest.json",
+    provides: [capTransport],
+    requires: [],
+    extension: zeroAddress,
+    assets: [
+      preactAsset,
+      {
+        routePath: "vendor/trystero-nostr@1.js",
+        ethfsFilename: "vendor/trystero-nostr@1.js.gz",
+        contentType: "application/javascript",
+        gzipped: true,
+      },
+      {
+        routePath: "modules/official/trystero@1.js",
+        ethfsFilename: "official/trystero@1.js.gz",
+        contentType: "application/javascript",
+        gzipped: true,
+      },
+    ],
+    imports: [
+      ...preactImports,
+      { specifier: "trystero/nostr", routePath: "vendor/trystero-nostr@1.js" },
+      { specifier: "trystero", routePath: "vendor/trystero-nostr@1.js" },
+      {
+        specifier: "@moduleth/trystero",
+        routePath: "modules/official/trystero@1.js",
       },
     ],
   });
-  await publicClient.waitForTransactionReceipt({ hash: inspectorTx });
+
+  // 5d. official/chat (Signed P2P Chat Tab)
+  await publish({
+    namespace: "official",
+    slug: "chat",
+    kind: 2, // Tab
+    label: "Chat",
+    entrySpecifier: "@moduleth/chat",
+    manifestEthfsFile: "official/chat@1.manifest.json",
+    provides: [],
+    requires: [capTransport],
+    extension: zeroAddress,
+    assets: [
+      preactAsset,
+      {
+        routePath: "modules/official/chat@1.js",
+        ethfsFilename: "official/chat@1.js.gz",
+        contentType: "application/javascript",
+        gzipped: true,
+      },
+    ],
+    imports: [
+      ...preactImports,
+      { specifier: "@moduleth/chat", routePath: "modules/official/chat@1.js" },
+    ],
+  });
+
+  // 5e. official/inspector (On-Chain Spine Inspector Tab)
+  await publish({
+    namespace: "official",
+    slug: "inspector",
+    kind: 2, // Tab
+    label: "Inspector",
+    entrySpecifier: "@moduleth/inspector",
+    manifestEthfsFile: "",
+    provides: [],
+    requires: [],
+    extension: zeroAddress,
+    assets: [
+      preactAsset,
+      {
+        routePath: "modules/official/inspector@1.js",
+        ethfsFilename: "official/inspector@1.js.gz",
+        contentType: "application/javascript",
+        gzipped: true,
+      },
+    ],
+    imports: [
+      ...preactImports,
+      {
+        specifier: "@moduleth/inspector",
+        routePath: "modules/official/inspector@1.js",
+      },
+    ],
+  });
 
   const coreId = await publicClient.readContract({
     address: registry,
     abi: moduleRegistryAbi,
     functionName: "computeModuleId",
     args: ["official", "core"],
+  });
+  const trysteroId = await publicClient.readContract({
+    address: registry,
+    abi: moduleRegistryAbi,
+    functionName: "computeModuleId",
+    args: ["official", "trystero"],
+  });
+  const chatId = await publicClient.readContract({
+    address: registry,
+    abi: moduleRegistryAbi,
+    functionName: "computeModuleId",
+    args: ["official", "chat"],
   });
   const inspectorId = await publicClient.readContract({
     address: registry,
@@ -269,8 +421,41 @@ export async function seedLocal(rpcUrl = "http://127.0.0.1:8545") {
     args: ["official", "inspector"],
   });
 
-  // 6. Register starter template & spawn Genesis sample app
-  const tplTx = await walletClient.writeContract({
+  // 6a. Register Template #0: Standard P2P Space (core + trystero + chat)
+  const stdTplTx = await walletClient.writeContract({
+    address: factory,
+    abi: modulethFactoryAbi,
+    functionName: "createTemplate",
+    args: [
+      {
+        slug: "p2p-space",
+        title: "Standard P2P Space",
+        description:
+          "Serverless WebRTC/Nostr P2P Space with Trystero connectivity, signed guest/EIP-712 Chat, and Owner Admin drawer",
+        baseModules: [
+          { moduleId: coreId, version: 1 },
+          { moduleId: trysteroId, version: 1 },
+          { moduleId: chatId, version: 1 },
+        ],
+        defaultConfigs: [
+          {
+            moduleId: chatId,
+            configJson: JSON.stringify({
+              historyMode: "p2p-sync",
+              maxMessages: 200,
+              welcomeBanner:
+                "Serverless EthFS P2P room — messages are verified locally via WebCrypto P-256 & EIP-712 wallet delegations.",
+            }),
+            extensionData: "0x",
+          },
+        ],
+      },
+    ],
+  });
+  await publicClient.waitForTransactionReceipt({ hash: stdTplTx });
+
+  // 6b. Register Template #1: Minimal Spine Starter (core + inspector, zero external network caps)
+  const spineTplTx = await walletClient.writeContract({
     address: factory,
     abi: modulethFactoryAbi,
     functionName: "createTemplate",
@@ -278,7 +463,7 @@ export async function seedLocal(rpcUrl = "http://127.0.0.1:8545") {
       {
         slug: "spine-starter",
         title: "Spine Starter",
-        description: "Core ~4KB Host Kernel + EthFS Preact Inspector",
+        description: "Core Host Kernel + EthFS Preact Inspector (strict self-only CSP)",
         baseModules: [
           { moduleId: coreId, version: 1 },
           { moduleId: inspectorId, version: 1 },
@@ -297,8 +482,9 @@ export async function seedLocal(rpcUrl = "http://127.0.0.1:8545") {
       },
     ],
   });
-  await publicClient.waitForTransactionReceipt({ hash: tplTx });
+  await publicClient.waitForTransactionReceipt({ hash: spineTplTx });
 
+  // 7. Spawn Standard P2P Space sample app
   const salt = ("0x" + "01".repeat(32)) as Hex;
   const sampleApp = await publicClient.readContract({
     address: factory,
@@ -311,7 +497,7 @@ export async function seedLocal(rpcUrl = "http://127.0.0.1:8545") {
     address: factory,
     abi: modulethFactoryAbi,
     functionName: "createApp",
-    args: [0n, "Moduleth Genesis App", [], [], salt, false],
+    args: [0n, "Moduleth Standard P2P Space", [], [], salt, false],
   });
   await publicClient.waitForTransactionReceipt({ hash: spawnTx });
 

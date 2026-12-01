@@ -1,0 +1,32 @@
+{
+  "id": "official/chat",
+  "version": 1,
+  "label": "P2P Chat",
+  "description": "Serverless WebRTC room chat using zero-RPC WebCrypto guest session signatures and EIP-712 wallet delegations.",
+  "configSchema": {
+    "type": "object",
+    "properties": {
+      "historyMode": {
+        "type": "string",
+        "enum": ["p2p-sync", "ephemeral"],
+        "default": "p2p-sync",
+        "title": "History Persistence Mode",
+        "description": "p2p-sync persists verified envelopes in IndexedDB and syncs bounded catch-up history to joining peers; ephemeral keeps messages strictly in volatile memory."
+      },
+      "maxMessages": {
+        "type": "integer",
+        "minimum": 10,
+        "maximum": 1000,
+        "default": 200,
+        "title": "Max Retained Messages",
+        "description": "Upper bound on retained messages in memory, IndexedDB, and peer catch-up sync."
+      },
+      "welcomeBanner": {
+        "type": "string",
+        "default": "",
+        "title": "Room Topic / Welcome Banner",
+        "description": "Optional topic banner shown at the top of the chat view."
+      }
+    }
+  }
+}

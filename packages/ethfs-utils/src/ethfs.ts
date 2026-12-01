@@ -114,6 +114,13 @@ export const fileStoreAbi = [
   },
   {
     type: "function",
+    name: "readFile",
+    stateMutability: "view",
+    inputs: [{ name: "filename", type: "string" }],
+    outputs: [{ name: "contents", type: "string" }],
+  },
+  {
+    type: "function",
     name: "createFileFromPointers",
     stateMutability: "nonpayable",
     inputs: [

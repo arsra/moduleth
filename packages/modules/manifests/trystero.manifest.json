@@ -1,0 +1,30 @@
+{
+  "id": "official/trystero",
+  "version": 1,
+  "label": "Trystero P2P Transport",
+  "description": "Serverless WebRTC mesh over Nostr signaling with deterministic room IDs, relay overrides, and dual BYO TURN + IP-privacy relay mode.",
+  "configSchema": {
+    "type": "object",
+    "properties": {
+      "relays": {
+        "type": "array",
+        "items": { "type": "string" },
+        "default": [],
+        "title": "Nostr Signaling Relays",
+        "description": "Optional owner-pinned wss:// Nostr relay URLs (leave empty to use Trystero defaults; users can still override locally)."
+      },
+      "turnCredentialsUrl": {
+        "type": "string",
+        "default": "",
+        "title": "TURN Credentials Endpoint URL",
+        "description": "Optional HTTPS URL returning ephemeral TURN ICE credentials ({ iceServers: [...] })."
+      },
+      "defaultRelayOnly": {
+        "type": "boolean",
+        "default": false,
+        "title": "Default Relay-Only IP Privacy",
+        "description": "Default iceTransportPolicy to 'relay' when TURN servers are configured."
+      }
+    }
+  }
+}
