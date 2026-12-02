@@ -26,7 +26,7 @@ A maximally on-chain, composable web application protocol where feature bundles 
   - Factory Launchpad UI served both at `/` on `@moduleth/web-host` *and* uploaded to EthFS for `web3://<factory>/` + `html()`
   - Creation UX: **Born-Frozen (`freezeOnCreate`) toggle**, **in-browser WebWorker `CREATE2` vanity salt miner** (`0x0000…` app prefixes via `predictAppAddress`), and **1-click standalone `app.html` download**
   - Naming UX: **1-click ENS (`web3://` ERC-6821 `contenthash`) & Wei Name Service (`.wei` -> `<name>.wei.limo`) binding helpers**
-  - In-browser `.js` drag-and-drop (`CompressionStream('gzip')` -> EthFS `FileStore` -> `ModuleRegistry`) + CLI custom module starter template
+  - In-browser `.js` drag-and-drop (`CompressionStream('gzip')` -> EthFS `FileStore` -> `ModuleRegistry`) + CLI custom module starter template (illustrated by a `<2 KB` deterministic `<namespace>/telegram-chat` "Audacious / 1920s Telegram" wire-constrained sample module)
   - Wildcard subdomain DNS (`*.<chain>.<gateway>`) + Base Sepolia / Base Mainnet deployment & verification scripts
 
 ---
@@ -92,4 +92,4 @@ A maximally on-chain, composable web application protocol where feature bundles 
 
 ## 3. Post-V1 Privacy Roadmap Notes (Kohaku / Stealth)
 - `@moduleth/core` includes **EIP-6963** provider discovery from Milestone 1 so `kohaku-extension` and privacy-preserving wallets connect natively, while ERC-8244 `html()` + `renounceAndFreeze()` give privacy frontends the exact zero-gateway, zero-admin censorship resistance of deployments like `tacit.wei`.
-- Future composable modules (`official/stealth-pay` via ERC-5564 ~3 KB secp256k1 math, ZK WASM provers, or `@kohaku-eth/plugins` Host adapter) attach cleanly via `setModules()` with zero changes to `ModulethApp.sol` or `@moduleth/core`.
+- Future composable modules (`official/stealth-pay` via ERC-5564 ~3 KB secp256k1 math, ZK WASM provers, `@kohaku-eth/plugins` Host adapter, or stylometry-scrubbing chat modules using deterministic wire schemas rather than external CDN LLM weights) attach cleanly via `setModules()` with zero changes to `ModulethApp.sol` or `@moduleth/core`.
