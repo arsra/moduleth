@@ -9,7 +9,7 @@ enum ModuleKind {
 
 struct AssetRef {
     string routePath; // Normalized relative path without leading slash, e.g. "modules/official/core@1.js"
-    string ethfsFilename; // Key inside EthFS FileStore (0xFe1411d6864592549AdE050215482e4385dFa0FB)
+    address[] pointers; // Ordered SSTORE2 chunk pointers (0x00 STOP + <=24,575 B content each)
     string contentType; // MIME type, e.g. "application/javascript", "application/wasm", "text/css"
     bool gzipped; // True to emit ERC-7618 "Content-Encoding: gzip"
 }
@@ -25,7 +25,7 @@ struct ModuleInput {
     ModuleKind kind;
     string label;
     string entrySpecifier;
-    string manifestEthfsFile;
+    address[] manifestPointers;
     bytes32[] provides;
     bytes32[] requires;
     address extension;
@@ -41,7 +41,7 @@ struct ModuleRecord {
     ModuleKind kind;
     string label;
     string entrySpecifier;
-    string manifestEthfsFile;
+    address[] manifestPointers;
     bytes32[] provides;
     bytes32[] requires;
     address extension;

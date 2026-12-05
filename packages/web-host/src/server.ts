@@ -10,7 +10,11 @@ import {
   http,
   isAddress,
 } from "viem";
-import { erc8244Abi, modulethFactoryAbi } from "@moduleth/ethfs-utils";
+import {
+  SAFE_SINGLETON_FACTORY,
+  erc8244Abi,
+  modulethFactoryAbi,
+} from "@moduleth/ethfs-utils";
 
 /**
  * Binary-safe ERC-5219 ABI: `body` is decoded as raw `bytes` (`Hex`) instead of UTF-8 `string`
@@ -161,13 +165,15 @@ export function createGatewayServer(opts: GatewayOptions = {}) {
   const clients = new Map<number, ReturnType<typeof createPublicClient>>();
   const immutableCache = new Map<string, CachedAsset>();
   const deployFile =
-    opts.deployManifestPath || resolve(process.cwd(), ".local-deploy.json");
+    opts.deployManifestPath ||
+    process.env.DEPLOY_MANIFEST ||
+    resolve(process.cwd(), ".local-deploy.json");
 
   function readDeployManifest(): {
     chainId: number;
-    fileStore: Address;
     registry: Address;
     factory: Address;
+    boardExtension?: Address;
     sampleApp?: Address;
   } | null {
     if (!existsSync(deployFile)) return null;
@@ -327,11 +333,14 @@ export function createGatewayServer(opts: GatewayOptions = {}) {
     const [, portPart] = rawHost.split(":");
     const portSuffix = portPart ? `:${portPart}` : "";
     const hostOnly = rawHost.split(":")[0].toLowerCase();
-    const baseDomain =
-      hostOnly === "127.0.0.1" || hostOnly === "localhost"
-        ? "localhost"
-        : hostOnly;
-    return `http://${appAddress.toLowerCase()}.${chainId}.${baseDomain}${portSuffix}/`;
+    const isLocal = hostOnly === "127.0.0.1" || hostOnly === "localhost";
+    const baseDomain = isLocal ? "localhost" : hostOnly;
+    const protoHeader = String(req.headers["x-forwarded-proto"] || "")
+      .split(",")[0]
+      .trim()
+      .toLowerCase();
+    const scheme = !isLocal && protoHeader === "https" ? "https" : "http";
+    return `${scheme}://${appAddress.toLowerCase()}.${chainId}.${baseDomain}${portSuffix}/`;
   }
 
   async function renderHome(req: IncomingMessage, res: ServerResponse) {
@@ -385,13 +394,18 @@ export function createGatewayServer(opts: GatewayOptions = {}) {
     <style>body{margin:0;background:#0b0d12;color:#e8ecf4;font-family:ui-sans-serif,system-ui,-apple-system,sans-serif;padding:2.5rem 1.25rem}main{max-width:820px;margin:0 auto}code{color:#8fb2ff}</style></head>
     <body><main>
       <h1 style="margin:0 0 .35rem;font-size:1.55rem">Moduleth Companion Gateway</h1>
-      <p style="margin:0 0 1.75rem;color:#8b95ab;font-size:.92rem">Subdomain-isolated ERC-5219 + ERC-7618 (gzip) + ERC-8244 (<code>html()</code>) companion host resolving 100% on-chain EthFS modular apps.</p>
+      <p style="margin:0 0 1.75rem;color:#8b95ab;font-size:.92rem">Subdomain-isolated ERC-5219 + ERC-7618 (gzip) + ERC-8244 (<code>html()</code>) companion host resolving 100% on-chain SSTORE2 modular apps.</p>
       ${
         deployInfo
           ? `<div style="margin-bottom:1.5rem;padding:.9rem 1rem;border:1px solid #232a3b;border-radius:.6rem;background:#131722;font-size:.82rem;display:grid;gap:.35rem">
               <div><strong>Chain ID:</strong> ${deployInfo.chainId}</div>
-              <div><strong>EthFS FileStore:</strong> <code>${deployInfo.fileStore}</code></div>
+              <div><strong>Chunk Deployer (CREATE2):</strong> <code>${SAFE_SINGLETON_FACTORY}</code></div>
               <div><strong>ModuleRegistry:</strong> <code>${deployInfo.registry}</code></div>
+              ${
+                deployInfo.boardExtension
+                  ? `<div><strong>BoardExtension:</strong> <code>${deployInfo.boardExtension}</code></div>`
+                  : ""
+              }
               <div><strong>ModulethFactory:</strong> <code>${deployInfo.factory}</code> (<a href="/factory/${deployInfo.chainId}/${deployInfo.factory}/" style="color:#5b8cff">web3:// view</a>)</div>
             </div>`
           : ""

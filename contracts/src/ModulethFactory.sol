@@ -6,13 +6,13 @@ import {LibClone} from "solady/utils/LibClone.sol";
 import {LibString} from "solady/utils/LibString.sol";
 import {DynamicBufferLib} from "solady/utils/DynamicBufferLib.sol";
 import {SSTORE2} from "solady/utils/SSTORE2.sol";
-import {IFileStore} from "ethfs/IFileStore.sol";
 import {IERC5219, KeyValue} from "./interfaces/IERC5219.sol";
 import {IERC8244} from "./interfaces/IERC8244.sol";
 import {ModuleRegistry} from "./ModuleRegistry.sol";
 import {ModulethApp} from "./ModulethApp.sol";
 import {AssetRef, ModuleConfigInput, ModuleRef} from "./types/ModuleTypes.sol";
 import {JsonEscape} from "./utils/JsonEscape.sol";
+import {SSTORE2ChunkReader} from "./utils/SSTORE2ChunkReader.sol";
 
 /// @title ModulethFactory — Open template catalog, CREATE2 EIP-1167 app spawner, and ERC-5219/8244 Launchpad server
 contract ModulethFactory is Ownable, IERC5219, IERC8244 {
@@ -48,15 +48,14 @@ contract ModulethFactory is Ownable, IERC5219, IERC8244 {
     }
 
     address public immutable registry;
-    address public immutable fileStore;
     address public immutable appImplementation;
 
     address[] internal _templatePointers;
     AppInfo[] internal _allApps;
     mapping(address owner => address[]) internal _appsByCreator;
 
-    // Optional on-chain EthFS Launchpad assets for web3://<factory>/
-    string public launchpadIndexEthfs;
+    // Optional on-chain SSTORE2 Launchpad assets for web3://<factory>/
+    address[] internal _launchpadIndexPointers;
     bool public launchpadIndexGzipped;
     AssetRef[] internal _launchpadAssets;
 
@@ -74,19 +73,16 @@ contract ModulethFactory is Ownable, IERC5219, IERC8244 {
         string title,
         bool frozenAtCreation
     );
-    event LaunchpadAssetsUpdated(string indexEthfsFile, uint256 assetCount);
+    event LaunchpadAssetsUpdated(uint256 indexChunkCount, uint256 assetCount);
 
     error TemplateNotFound(uint256 templateId);
-    error EthFSFileMissing(string filename);
 
     constructor(
         address _registry,
-        address _fileStore,
         address _appImplementation,
         address _initialOwner
     ) {
         registry = _registry;
-        fileStore = _fileStore;
         appImplementation = _appImplementation;
         _initializeOwner(_initialOwner);
     }
@@ -243,24 +239,28 @@ contract ModulethFactory is Ownable, IERC5219, IERC8244 {
     //////////////////////////////////////////////////////////////*/
 
     function setLaunchpadAssets(
-        string calldata indexEthfs,
+        address[] calldata indexPointers,
         bool indexGzipped,
         AssetRef[] calldata assets
     ) external onlyOwner {
-        IFileStore store = IFileStore(fileStore);
-        if (bytes(indexEthfs).length > 0 && !store.fileExists(indexEthfs)) {
-            revert EthFSFileMissing(indexEthfs);
+        if (indexPointers.length > 0) {
+            SSTORE2ChunkReader.validateOptionalPointers(indexPointers);
+        }
+        delete _launchpadIndexPointers;
+        for (uint256 i = 0; i < indexPointers.length; i++) {
+            _launchpadIndexPointers.push(indexPointers[i]);
         }
         delete _launchpadAssets;
         for (uint256 i = 0; i < assets.length; i++) {
-            if (!store.fileExists(assets[i].ethfsFilename)) {
-                revert EthFSFileMissing(assets[i].ethfsFilename);
-            }
+            SSTORE2ChunkReader.validatePointers(assets[i].pointers);
             _launchpadAssets.push(assets[i]);
         }
-        launchpadIndexEthfs = indexEthfs;
         launchpadIndexGzipped = indexGzipped;
-        emit LaunchpadAssetsUpdated(indexEthfs, assets.length);
+        emit LaunchpadAssetsUpdated(indexPointers.length, assets.length);
+    }
+
+    function getLaunchpadIndexPointers() external view returns (address[] memory) {
+        return _launchpadIndexPointers;
     }
 
     function resolveMode() external pure override returns (bytes32) {
@@ -282,8 +282,8 @@ contract ModulethFactory is Ownable, IERC5219, IERC8244 {
                 (bytes(resource[0]).length == 0 ||
                     keccak256(bytes(resource[0])) == keccak256("index.html")))
         ) {
-            if (bytes(launchpadIndexEthfs).length > 0) {
-                body = IFileStore(fileStore).getFile(launchpadIndexEthfs).read();
+            if (_launchpadIndexPointers.length > 0) {
+                body = SSTORE2ChunkReader.readString(_launchpadIndexPointers);
                 if (launchpadIndexGzipped) {
                     headers = new KeyValue[](2);
                     headers[0] = KeyValue("Content-Type", "text/html; charset=utf-8");
@@ -305,7 +305,7 @@ contract ModulethFactory is Ownable, IERC5219, IERC8244 {
         for (uint256 i = 0; i < _launchpadAssets.length; i++) {
             if (keccak256(bytes(_launchpadAssets[i].routePath)) == targetHash) {
                 AssetRef memory asset = _launchpadAssets[i];
-                body = IFileStore(fileStore).getFile(asset.ethfsFilename).read();
+                body = SSTORE2ChunkReader.readString(asset.pointers);
                 if (asset.gzipped) {
                     headers = new KeyValue[](3);
                     headers[0] = KeyValue("Content-Type", asset.contentType);
@@ -326,8 +326,8 @@ contract ModulethFactory is Ownable, IERC5219, IERC8244 {
     }
 
     function html() external view override returns (string memory) {
-        if (bytes(launchpadIndexEthfs).length > 0 && !launchpadIndexGzipped) {
-            return IFileStore(fileStore).getFile(launchpadIndexEthfs).read();
+        if (_launchpadIndexPointers.length > 0 && !launchpadIndexGzipped) {
+            return SSTORE2ChunkReader.readString(_launchpadIndexPointers);
         }
         return _renderFallbackLaunchpadHtml();
     }

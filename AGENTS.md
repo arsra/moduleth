@@ -25,17 +25,18 @@ Read [ARCHITECTURE.md](./ARCHITECTURE.md) first for the protocol specification, 
 
 ## 2. Repository Map
 
-- `contracts/src/` — Solidity (`^0.8.26`, Cancun, Solady + canonical EthFS `IFileStore`):
-  - `ModuleRegistry.sol` — Append-only `official/*` and user `<namespace>/*` EthFS module versions + `validateComposition` capability graph validator.
+- `contracts/src/` — Solidity (`^0.8.26`, Cancun, Solady + `SSTORE2ChunkReader`):
+  - `ModuleRegistry.sol` — Append-only `official/*` and user `<namespace>/*` SSTORE2 module versions, `readModuleManifest`, and `validateComposition` capability graph validator.
   - `ModulethApp.sol` — EIP-1167 cloned app instance (ERC-5219 `request()`, ERC-8244 `html()`, `rawAsset()`, owner controls, `freeze()`, `renounceAndFreeze()`).
   - `ModulethRenderer.sol` — Stateless HTML, ES `<script type="importmap">`, ERC-8244 standalone loader, and on-chain `sha256` CSP renderer.
   - `ModulethFactory.sol` — Template catalog, deterministic `CREATE2` EIP-1167 app spawner (`freezeOnCreate`, `predictAppAddress`), and Launchpad server.
+  - `utils/SSTORE2ChunkReader.sol` — Validates `0x00`-prefixed SSTORE2 chunks and concatenates `address[] pointers` via `extcodecopy`.
   - `extensions/` — Isolated `IModuleExtension` contracts (`BoardExtension.sol`); never use `delegatecall` for third-party modules.
-- `packages/ethfs-utils/` — SSTORE2 24,575-byte chunker, `CREATE2` pointer predictor, gzip uploader for canonical `FileStore` (`0xFe1411d6864592549AdE050215482e4385dFa0FB`), and typed contract ABIs (`abis.ts`).
+- `packages/ethfs-utils/` — SSTORE2 24,575-byte chunker, `CREATE2` pointer predictor, content-addressed uploader via Safe Singleton Factory (`0x914d7Fec6aaC8cd542e72Bca78B30650d45643d7`), and typed contract ABIs (`abis.ts`).
 - `packages/core/` — Tiny (~5 KB gzipped) Host Kernel: UI slots (`tab`, `header`, `drawer`), capability service container, EIP-6963 wallet discovery, local WebCrypto guest session key, and zero-RPC EIP-712 wallet delegation.
-- `packages/modules/` — Official Preact/TS feature modules compiled to standalone ESM + `.gz` bundles for EthFS.
-- `packages/web-host/` — Companion HTTP gateway supporting per-app subdomain Same-Origin isolation (`<0xAddr>.<chainId>.<domain>`), path fallback (`/app/:chainId/:addr/`), immutable caching, and standalone ERC-8244 `.html` export.
-- `scripts/` — `seed-local.ts` (Anvil deployment + EthFS seeding), `dev-spine.ts`, and `verify-spine.ts`.
+- `packages/modules/` — Official Preact/TS feature modules compiled to standalone ESM + `.gz` bundles for SSTORE2 chunks.
+- `packages/web-host/` — Companion HTTP gateway supporting per-app subdomain Same-Origin isolation (`<0xAddr>.<chainId>.<domain>`), path fallback (`/app/:chainId/:addr/`), `DEPLOY_MANIFEST` configuration, immutable caching, and standalone ERC-8244 `.html` export.
+- `scripts/` — `deploy.ts` (resumable multi-chain deployment + verification for Sepolia, Base Sepolia, Base, Mainnet, and Anvil), `seed-local.ts`, `dev-spine.ts`, and `verify-spine.ts`.
 
 ---
 

@@ -14,7 +14,7 @@ import {
 import { privateKeyToAccount } from "viem/accounts";
 import { anvil } from "viem/chains";
 import {
-  CANONICAL_FILESTORE_ADDRESS,
+  SAFE_SINGLETON_FACTORY,
   boardExtensionAbi,
   moduleRegistryAbi,
   modulethAppAbi,
@@ -54,6 +54,7 @@ import type {
   TransportService,
   TransportStatus,
 } from "../packages/modules/src/types.ts";
+import { deployModulethSuite } from "./deploy.ts";
 import { seedLocal } from "./seed-local.ts";
 import {
   createGatewayServer,
@@ -145,9 +146,25 @@ try {
     manifestPath: verifyManifestPath,
   });
   assert.equal(
-    deployed.fileStore.toLowerCase(),
-    CANONICAL_FILESTORE_ADDRESS.toLowerCase()
+    deployed.chunkDeployer.toLowerCase(),
+    SAFE_SINGLETON_FACTORY.toLowerCase()
   );
+  assert(deployed.sampleApp, "Expected sampleApp address");
+  assert(deployed.workspaceApp, "Expected workspaceApp address");
+
+  // Verify idempotent checkpoint resumption (reuses chunks, contracts, modules, templates, and apps)
+  const resumed = await deployModulethSuite({
+    network: "anvil",
+    rpcUrl,
+    privateKey: ANVIL_DEFAULT_PK,
+    manifestPath: verifyManifestPath,
+    fresh: false,
+    quiet: true,
+  });
+  assert.equal(resumed.registry, deployed.registry);
+  assert.equal(resumed.factory, deployed.factory);
+  assert.equal(resumed.sampleApp, deployed.sampleApp);
+  assert.equal(resumed.workspaceApp, deployed.workspaceApp);
 
   // Unit check for subdomain parser
   const parsedSub = parseSubdomainTarget(
@@ -898,7 +915,7 @@ try {
     );
 
     console.log(
-      "[verify:spine] End-to-end Milestone 3 (Anvil -> EthFS JS/WASM -> Trystero/Chat/Admin/Automerge/Whiteboard/RPC/Board -> Subdomain/CSP/ERC-8244) PASSED!"
+      "[verify:spine] End-to-end Milestone 3 (Anvil -> SSTORE2 JS/WASM -> Trystero/Chat/Admin/Automerge/Whiteboard/RPC/Board -> Subdomain/CSP/ERC-8244 + Resumable Deploy) PASSED!"
     );
   } finally {
     server.close();

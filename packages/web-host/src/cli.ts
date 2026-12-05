@@ -1,8 +1,14 @@
 import { createGatewayServer } from "./server.ts";
 
 const port = Number(process.env.PORT || 3000);
-const server = createGatewayServer({ port });
+const host = process.env.HOST || "127.0.0.1";
+const deployManifestPath = process.env.DEPLOY_MANIFEST || undefined;
 
-server.listen(port, "127.0.0.1", () => {
-  console.log(`[moduleth web-host] listening on http://127.0.0.1:${port}`);
+const server = createGatewayServer({ port, deployManifestPath });
+
+server.listen(port, host, () => {
+  console.log(`[moduleth web-host] listening on http://${host}:${port}`);
+  if (deployManifestPath) {
+    console.log(`[moduleth web-host] manifest: ${deployManifestPath}`);
+  }
 });

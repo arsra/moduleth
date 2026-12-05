@@ -33,7 +33,6 @@ contract ModulethRenderer {
 
     struct RenderInput {
         address appAddress;
-        address fileStore;
         address owner;
         bool frozen;
         string appTitle;
@@ -66,6 +65,7 @@ contract ModulethRenderer {
         AppViewState memory st = _loadAppViewState(inp.frozen, inp.activeModules);
 
         DynamicBufferLib.DynamicBuffer memory importmapBuf;
+        importmapBuf.reserve(1024);
         importmapBuf.p("{\"imports\":{");
         _appendImportSpecifiers(importmapBuf, st, true);
         importmapBuf.p("}}");
@@ -94,6 +94,7 @@ contract ModulethRenderer {
         httpCsp = string.concat(metaCsp, "; frame-ancestors 'none'");
 
         DynamicBufferLib.DynamicBuffer memory buf;
+        buf.reserve(4096);
         buf.p("<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"/>");
         buf.p("<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"/>");
         buf.p("<meta http-equiv=\"Content-Security-Policy\" content=\"");
@@ -134,6 +135,7 @@ contract ModulethRenderer {
         );
 
         DynamicBufferLib.DynamicBuffer memory buf;
+        buf.reserve(8192);
         buf.p("<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"/>");
         buf.p("<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"/>");
         buf.p("<meta http-equiv=\"Content-Security-Policy\" content=\"");
@@ -261,8 +263,6 @@ contract ModulethRenderer {
         buf.p(bytes(LibString.toHexStringChecksummed(inp.appAddress)));
         buf.p("\",\"registryAddress\":\"");
         buf.p(bytes(LibString.toHexStringChecksummed(registry)));
-        buf.p("\",\"fileStoreAddress\":\"");
-        buf.p(bytes(LibString.toHexStringChecksummed(inp.fileStore)));
         buf.p("\",\"appTitle\":\"");
         buf.p(bytes(JsonEscape.escapeJson(inp.appTitle)));
         buf.p("\",\"owner\":\"");

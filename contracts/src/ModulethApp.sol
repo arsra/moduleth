@@ -2,7 +2,6 @@
 pragma solidity ^0.8.26;
 
 import {DynamicBufferLib} from "solady/utils/DynamicBufferLib.sol";
-import {IFileStore} from "ethfs/IFileStore.sol";
 import {IERC5219, KeyValue} from "./interfaces/IERC5219.sol";
 import {IERC8244} from "./interfaces/IERC8244.sol";
 import {IModuleExtension} from "./interfaces/IModuleExtension.sol";
@@ -14,15 +13,15 @@ import {
     ModuleRecord,
     ModuleRef
 } from "./types/ModuleTypes.sol";
+import {SSTORE2ChunkReader} from "./utils/SSTORE2ChunkReader.sol";
 
-/// @title ModulethApp — Composable ERC-5219 & ERC-8244 on-chain web app instance backed by EthFS
+/// @title ModulethApp — Composable ERC-5219 & ERC-8244 on-chain web app instance backed by SSTORE2 chunks
 contract ModulethApp is IERC5219, IERC8244 {
     using DynamicBufferLib for DynamicBufferLib.DynamicBuffer;
 
     bytes32 public constant ADMIN_MODULE_ID = keccak256("official/admin");
 
     address public immutable registry;
-    address public immutable fileStore;
     address public immutable renderer;
 
     bool private _initialized;
@@ -57,9 +56,8 @@ contract ModulethApp is IERC5219, IERC8244 {
         _;
     }
 
-    constructor(address _registry, address _fileStore, address _renderer) {
+    constructor(address _registry, address _renderer) {
         registry = _registry;
-        fileStore = _fileStore;
         renderer = _renderer;
         _initialized = true; // Lock implementation contract
     }
@@ -229,7 +227,7 @@ contract ModulethApp is IERC5219, IERC8244 {
         string memory reqPath = _joinPath(resource);
         (bool found, AssetRef memory asset) = _findAsset(reqPath);
         if (found) {
-            body = IFileStore(fileStore).getFile(asset.ethfsFilename).read();
+            body = SSTORE2ChunkReader.readString(asset.pointers);
             if (asset.gzipped) {
                 headers = new KeyValue[](3);
                 headers[0] = KeyValue("Content-Type", asset.contentType);
@@ -244,9 +242,9 @@ contract ModulethApp is IERC5219, IERC8244 {
         }
 
         // Manifest lookup: "manifests/<namespace>/<slug>.json" for active modules
-        (bool foundManifest, string memory manifestFile) = _findManifest(reqPath);
+        (bool foundManifest, address[] memory manifestPointers) = _findManifest(reqPath);
         if (foundManifest) {
-            body = IFileStore(fileStore).getFile(manifestFile).read();
+            body = SSTORE2ChunkReader.readString(manifestPointers);
             headers = new KeyValue[](2);
             headers[0] = KeyValue("Content-Type", "application/json; charset=utf-8");
             headers[1] = KeyValue("Cache-Control", "public, max-age=31536000, immutable");
@@ -266,11 +264,11 @@ contract ModulethApp is IERC5219, IERC8244 {
         return ModulethRenderer(renderer).renderStandalone(_buildRenderInput());
     }
 
-    /// @notice Binary-safe raw EthFS asset reader used by the standalone ERC-8244 `html()` bootstrapper (`0xf494a84a`)
+    /// @notice Binary-safe raw SSTORE2 asset reader used by the standalone ERC-8244 `html()` bootstrapper (`0xf494a84a`)
     function rawAsset(string calldata routePath) external view returns (bytes memory) {
         (bool found, AssetRef memory asset) = _findAsset(routePath);
         if (!found) revert AssetNotFound(routePath);
-        return bytes(IFileStore(fileStore).getFile(asset.ethfsFilename).read());
+        return SSTORE2ChunkReader.readBytes(asset.pointers);
     }
 
     /*//////////////////////////////////////////////////////////////
@@ -285,7 +283,6 @@ contract ModulethApp is IERC5219, IERC8244 {
         }
         inp = ModulethRenderer.RenderInput({
             appAddress: address(this),
-            fileStore: fileStore,
             owner: owner,
             frozen: frozen,
             appTitle: appTitle,
@@ -326,7 +323,7 @@ contract ModulethApp is IERC5219, IERC8244 {
         return (false, empty);
     }
 
-    function _findManifest(string memory reqPath) internal view returns (bool, string memory) {
+    function _findManifest(string memory reqPath) internal view returns (bool, address[] memory) {
         ModuleRegistry reg = ModuleRegistry(registry);
         bytes32 targetHash = keccak256(bytes(reqPath));
         for (uint256 i = 0; i < _activeModules.length; i++) {
@@ -334,7 +331,7 @@ contract ModulethApp is IERC5219, IERC8244 {
                 _activeModules[i].moduleId,
                 _activeModules[i].version
             );
-            if (bytes(rec.manifestEthfsFile).length > 0) {
+            if (rec.manifestPointers.length > 0) {
                 string memory expected = string.concat(
                     "manifests/",
                     rec.namespace,
@@ -343,11 +340,11 @@ contract ModulethApp is IERC5219, IERC8244 {
                     ".json"
                 );
                 if (keccak256(bytes(expected)) == targetHash) {
-                    return (true, rec.manifestEthfsFile);
+                    return (true, rec.manifestPointers);
                 }
             }
         }
-        return (false, "");
+        return (false, new address[](0));
     }
 
     function _joinPath(string[] memory segments) internal pure returns (string memory) {

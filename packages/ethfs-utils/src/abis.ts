@@ -78,7 +78,7 @@ export const moduleRegistryAbi = [
           { name: "kind", type: "uint8" },
           { name: "label", type: "string" },
           { name: "entrySpecifier", type: "string" },
-          { name: "manifestEthfsFile", type: "string" },
+          { name: "manifestPointers", type: "address[]" },
           { name: "provides", type: "bytes32[]" },
           { name: "requires", type: "bytes32[]" },
           { name: "extension", type: "address" },
@@ -87,7 +87,7 @@ export const moduleRegistryAbi = [
             type: "tuple[]",
             components: [
               { name: "routePath", type: "string" },
-              { name: "ethfsFilename", type: "string" },
+              { name: "pointers", type: "address[]" },
               { name: "contentType", type: "string" },
               { name: "gzipped", type: "bool" },
             ],
@@ -152,7 +152,7 @@ export const moduleRegistryAbi = [
           { name: "kind", type: "uint8" },
           { name: "label", type: "string" },
           { name: "entrySpecifier", type: "string" },
-          { name: "manifestEthfsFile", type: "string" },
+          { name: "manifestPointers", type: "address[]" },
           { name: "provides", type: "bytes32[]" },
           { name: "requires", type: "bytes32[]" },
           { name: "extension", type: "address" },
@@ -164,7 +164,7 @@ export const moduleRegistryAbi = [
             type: "tuple[]",
             components: [
               { name: "routePath", type: "string" },
-              { name: "ethfsFilename", type: "string" },
+              { name: "pointers", type: "address[]" },
               { name: "contentType", type: "string" },
               { name: "gzipped", type: "bool" },
             ],
@@ -207,7 +207,7 @@ export const moduleRegistryAbi = [
           { name: "kind", type: "uint8" },
           { name: "label", type: "string" },
           { name: "entrySpecifier", type: "string" },
-          { name: "manifestEthfsFile", type: "string" },
+          { name: "manifestPointers", type: "address[]" },
           { name: "provides", type: "bytes32[]" },
           { name: "requires", type: "bytes32[]" },
           { name: "extension", type: "address" },
@@ -219,7 +219,7 @@ export const moduleRegistryAbi = [
             type: "tuple[]",
             components: [
               { name: "routePath", type: "string" },
-              { name: "ethfsFilename", type: "string" },
+              { name: "pointers", type: "address[]" },
               { name: "contentType", type: "string" },
               { name: "gzipped", type: "bool" },
             ],
@@ -235,6 +235,16 @@ export const moduleRegistryAbi = [
         ],
       },
     ],
+  },
+  {
+    type: "function",
+    name: "readModuleManifest",
+    stateMutability: "view",
+    inputs: [
+      { name: "moduleId", type: "bytes32" },
+      { name: "version", type: "uint32" },
+    ],
+    outputs: [{ name: "", type: "string" }],
   },
 ] as const;
 
@@ -412,6 +422,40 @@ export const modulethFactoryAbi = [
         ],
       },
     ],
+  },
+  {
+    type: "function",
+    name: "totalTemplates",
+    stateMutability: "view",
+    inputs: [],
+    outputs: [{ name: "", type: "uint256" }],
+  },
+  {
+    type: "function",
+    name: "setLaunchpadAssets",
+    stateMutability: "nonpayable",
+    inputs: [
+      { name: "indexPointers", type: "address[]" },
+      { name: "indexGzipped", type: "bool" },
+      {
+        name: "assets",
+        type: "tuple[]",
+        components: [
+          { name: "routePath", type: "string" },
+          { name: "pointers", type: "address[]" },
+          { name: "contentType", type: "string" },
+          { name: "gzipped", type: "bool" },
+        ],
+      },
+    ],
+    outputs: [],
+  },
+  {
+    type: "function",
+    name: "getLaunchpadIndexPointers",
+    stateMutability: "view",
+    inputs: [],
+    outputs: [{ name: "", type: "address[]" }],
   },
 ] as const;
 

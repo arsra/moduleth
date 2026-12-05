@@ -16,7 +16,6 @@ export interface ModulethBootPayload {
   chainId: number;
   appAddress: string;
   registryAddress: string;
-  fileStoreAddress: string;
   appTitle: string;
   owner: string;
   frozen: boolean;

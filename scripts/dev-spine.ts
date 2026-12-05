@@ -48,7 +48,7 @@ if (!existsSync(resolve(rootDir, "contracts/out/ModulethFactory.sol/ModulethFact
   throw new Error("Contracts not compiled yet. Run `forge build --root contracts` first.");
 }
 
-console.log("[dev:spine] Seeding canonical EthFS + Moduleth contracts…");
+console.log("[dev:spine] Seeding SSTORE2 chunks + Moduleth contracts…");
 const deployed = await seedLocal(rpcUrl);
 
 const server = createGatewayServer({

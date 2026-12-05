@@ -3,12 +3,7 @@ pragma solidity ^0.8.26;
 
 import {Test} from "forge-std/Test.sol";
 import {LibString} from "solady/utils/LibString.sol";
-import {FileStore} from "ethfs/FileStore.sol";
-import {IFileStore} from "ethfs/IFileStore.sol";
-import {
-    SAFE_SINGLETON_FACTORY,
-    SAFE_SINGLETON_FACTORY_BYTECODE
-} from "../lib/ethfs/packages/contracts/test/safeSingletonFactory.sol";
+import {SSTORE2} from "solady/utils/SSTORE2.sol";
 import {KeyValue} from "../src/interfaces/IERC5219.sol";
 import {IModuleExtension} from "../src/interfaces/IModuleExtension.sol";
 import {
@@ -19,6 +14,7 @@ import {
     ModuleKind,
     ModuleRef
 } from "../src/types/ModuleTypes.sol";
+import {SSTORE2ChunkReader} from "../src/utils/SSTORE2ChunkReader.sol";
 import {ModuleRegistry} from "../src/ModuleRegistry.sol";
 import {ModulethApp} from "../src/ModulethApp.sol";
 import {ModulethRenderer} from "../src/ModulethRenderer.sol";
@@ -39,8 +35,20 @@ contract RevertingUninstallExtension is IModuleExtension {
     }
 }
 
+contract NonSstore2Contract {
+    function ping() external pure returns (uint256) {
+        return 1;
+    }
+}
+
 contract ModulethTest is Test {
-    FileStore public fileStore;
+    address internal constant SAFE_SINGLETON_FACTORY =
+        0x914d7Fec6aaC8cd542e72Bca78B30650d45643d7;
+    bytes internal constant SAFE_SINGLETON_FACTORY_BYTECODE =
+        hex"7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffe03601600081602082378035828234f58015156039578182fd5b8082525050506014600cf3";
+    bytes32 internal constant CHUNK_SALT = bytes32("Moduleth");
+    uint256 internal constant MAX_CHUNK = 24_575;
+
     ModuleRegistry public registry;
     ModulethFactory public factory;
     BoardExtension public boardExt;
@@ -59,33 +67,31 @@ contract ModulethTest is Test {
     bytes32 public chatId;
     bytes32 public boardId;
 
+    address[] internal preactPtrs;
+    address[] internal corePtrs;
+    address[] internal adminPtrs;
+    address[] internal trysteroPtrs;
+    address[] internal chatPtrs;
+    address[] internal chatManifestPtrs;
+    address[] internal boardPtrs;
+
     function setUp() public {
         vm.etch(SAFE_SINGLETON_FACTORY, SAFE_SINGLETON_FACTORY_BYTECODE);
-        fileStore = new FileStore(SAFE_SINGLETON_FACTORY);
 
-        registry = new ModuleRegistry(address(fileStore), admin);
+        registry = new ModuleRegistry(admin);
         ModulethRenderer renderer = new ModulethRenderer(address(registry));
-        ModulethApp appImpl = new ModulethApp(
-            address(registry),
-            address(fileStore),
-            address(renderer)
-        );
-        factory = new ModulethFactory(
-            address(registry),
-            address(fileStore),
-            address(appImpl),
-            admin
-        );
+        ModulethApp appImpl = new ModulethApp(address(registry), address(renderer));
+        factory = new ModulethFactory(address(registry), address(appImpl), admin);
         boardExt = new BoardExtension();
 
-        // Seed EthFS files (including simulated gzip binary payload)
-        fileStore.createFile("vendor/preact@10.js.gz", string(abi.encodePacked(hex"1f8b08", "preact-gz-bytes")));
-        fileStore.createFile("official/core@1.js.gz", string(abi.encodePacked(hex"1f8b08", "core-kernel-v1")));
-        fileStore.createFile("official/admin@1.js.gz", string(abi.encodePacked(hex"1f8b08", "admin-drawer-v1")));
-        fileStore.createFile("official/trystero@1.js.gz", string(abi.encodePacked(hex"1f8b08", "trystero-v1")));
-        fileStore.createFile("official/chat@1.js.gz", string(abi.encodePacked(hex"1f8b08", "chat-v1")));
-        fileStore.createFile("official/chat@1.manifest.json", "{\"options\":[\"historyMode\"]}");
-        fileStore.createFile("official/board@1.js", "export default { id: 'official/board' };");
+        // Seed direct SSTORE2 chunks via Safe Singleton Factory (including simulated gzip binary payloads)
+        preactPtrs = _writeChunks(abi.encodePacked(hex"1f8b08", "preact-gz-bytes"));
+        corePtrs = _writeChunks(abi.encodePacked(hex"1f8b08", "core-kernel-v1"));
+        adminPtrs = _writeChunks(abi.encodePacked(hex"1f8b08", "admin-drawer-v1"));
+        trysteroPtrs = _writeChunks(abi.encodePacked(hex"1f8b08", "trystero-v1"));
+        chatPtrs = _writeChunks(abi.encodePacked(hex"1f8b08", "chat-v1"));
+        chatManifestPtrs = _writeChunks("{\"options\":[\"historyMode\"]}");
+        boardPtrs = _writeChunks("export default { id: 'official/board' };");
 
         vm.startPrank(admin);
         (coreId, ) = registry.publishModule(_coreInput());
@@ -126,24 +132,143 @@ contract ModulethTest is Test {
         registry.publishModule(_chatInput("unauthorized"));
 
         // Alice can publish her own custom module under "alice/notes"
-        fileStore.createFile("alice/notes@1.js", "export default { id: 'alice/notes' };");
+        address[] memory notesV1Ptrs = _writeChunks("export default { id: 'alice/notes' };");
         vm.prank(alice);
-        (bytes32 notesId, uint32 v1) = registry.publishModule(_customNotesInput("alice/notes@1.js", "Notes v1"));
+        (bytes32 notesId, uint32 v1) = registry.publishModule(
+            _customNotesInput(notesV1Ptrs, "Notes v1")
+        );
         assertEq(v1, 1);
         assertEq(registry.namespaceOwners(keccak256("alice")), alice);
 
         // Bob cannot hijack "alice" namespace
         vm.prank(bob);
-        vm.expectRevert(abi.encodeWithSelector(ModuleRegistry.UnauthorizedNamespace.selector, "alice"));
-        registry.publishModule(_customNotesInput("alice/notes@1.js", "Hijack"));
+        vm.expectRevert(
+            abi.encodeWithSelector(ModuleRegistry.UnauthorizedNamespace.selector, "alice")
+        );
+        registry.publishModule(_customNotesInput(notesV1Ptrs, "Hijack"));
 
         // Publishing v2 preserves v1 immutably
-        fileStore.createFile("alice/notes@2.js", "export default { id: 'alice/notes-v2' };");
+        address[] memory notesV2Ptrs = _writeChunks("export default { id: 'alice/notes-v2' };");
         vm.prank(alice);
-        (, uint32 v2) = registry.publishModule(_customNotesInput("alice/notes@2.js", "Notes v2"));
+        (, uint32 v2) = registry.publishModule(_customNotesInput(notesV2Ptrs, "Notes v2"));
         assertEq(v2, 2);
         assertEq(registry.getModuleVersion(notesId, 1).label, "Notes v1");
         assertEq(registry.getModuleVersion(notesId, 2).label, "Notes v2");
+
+        // Verify readModuleManifest view on ModuleRegistry
+        assertEq(registry.readModuleManifest(chatId, 1), "{\"options\":[\"historyMode\"]}");
+        assertEq(registry.readModuleManifest(coreId, 1), "");
+    }
+
+    function testChunkPointerValidationAndMultiChunkStitching() public {
+        // 1. Empty pointers array must revert
+        AssetRef[] memory emptyAssets = new AssetRef[](1);
+        emptyAssets[0] = AssetRef(
+            "modules/alice/empty.js",
+            new address[](0),
+            "application/javascript",
+            false
+        );
+        ImportEntry[] memory imps = new ImportEntry[](1);
+        imps[0] = ImportEntry("@alice/empty", "modules/alice/empty.js");
+
+        vm.prank(alice);
+        vm.expectRevert(SSTORE2ChunkReader.EmptyChunkList.selector);
+        registry.publishModule(
+            ModuleInput({
+                namespace: "alice",
+                slug: "empty",
+                kind: ModuleKind.Tab,
+                label: "Empty",
+                entrySpecifier: "@alice/empty",
+                manifestPointers: new address[](0),
+                provides: new bytes32[](0),
+                requires: new bytes32[](0),
+                extension: address(0),
+                assets: emptyAssets,
+                imports: imps
+            })
+        );
+
+        // 2. Non-SSTORE2 contract (missing leading 0x00 STOP opcode) must revert
+        NonSstore2Contract nonStop = new NonSstore2Contract();
+        address[] memory badPtrs = new address[](1);
+        badPtrs[0] = address(nonStop);
+        emptyAssets[0].pointers = badPtrs;
+
+        vm.prank(alice);
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                SSTORE2ChunkReader.InvalidChunkPointer.selector,
+                address(nonStop)
+            )
+        );
+        registry.publishModule(
+            ModuleInput({
+                namespace: "alice",
+                slug: "badptr",
+                kind: ModuleKind.Tab,
+                label: "BadPtr",
+                entrySpecifier: "@alice/empty",
+                manifestPointers: new address[](0),
+                provides: new bytes32[](0),
+                requires: new bytes32[](0),
+                extension: address(0),
+                assets: emptyAssets,
+                imports: imps
+            })
+        );
+
+        // 3. Multi-chunk SSTORE2 binary payload (>24,575 B across 2 chunks) stitches losslessly
+        bytes memory largePayload = new bytes(MAX_CHUNK + 513);
+        for (uint256 i = 0; i < largePayload.length; i++) {
+            largePayload[i] = bytes1(uint8((i * 31 + 7) & 0xff));
+        }
+        address[] memory multiPtrs = _writeChunks(largePayload);
+        assertEq(multiPtrs.length, 2);
+
+        AssetRef[] memory largeAssets = new AssetRef[](1);
+        largeAssets[0] = AssetRef(
+            "modules/alice/large.bin",
+            multiPtrs,
+            "application/octet-stream",
+            true
+        );
+        ImportEntry[] memory largeImps = new ImportEntry[](1);
+        largeImps[0] = ImportEntry("@alice/large", "modules/alice/large.bin");
+
+        vm.prank(alice);
+        (bytes32 largeModId, ) = registry.publishModule(
+            ModuleInput({
+                namespace: "alice",
+                slug: "large",
+                kind: ModuleKind.Tab,
+                label: "Large",
+                entrySpecifier: "@alice/large",
+                manifestPointers: new address[](0),
+                provides: new bytes32[](0),
+                requires: new bytes32[](0),
+                extension: address(0),
+                assets: largeAssets,
+                imports: largeImps
+            })
+        );
+
+        ModuleRef[] memory mods = new ModuleRef[](2);
+        mods[0] = ModuleRef(coreId, 1);
+        mods[1] = ModuleRef(largeModId, 1);
+
+        vm.prank(alice);
+        address appAddr = factory.createCustomApp(
+            "Multi-Chunk App",
+            mods,
+            new ModuleConfigInput[](0),
+            bytes32(uint256(777)),
+            true
+        );
+        bytes memory stitched = ModulethApp(appAddr).rawAsset("modules/alice/large.bin");
+        assertEq(keccak256(stitched), keccak256(largePayload));
+        assertEq(stitched.length, largePayload.length);
     }
 
     function testCapabilityValidationRevertsOnMissingTransport() public {
@@ -153,18 +278,20 @@ contract ModulethTest is Test {
         broken[1] = ModuleRef(chatId, 1);
 
         vm.expectRevert(
-            abi.encodeWithSelector(ModuleRegistry.MissingCapability.selector, chatId, CAP_TRANSPORT)
+            abi.encodeWithSelector(
+                ModuleRegistry.MissingCapability.selector,
+                chatId,
+                CAP_TRANSPORT
+            )
         );
         registry.validateComposition(broken);
     }
 
     function testSpawnTemplateWithExtraModulesAndErc5219Serving() public {
-        fileStore.createFile("alice/notes@1.js", "export default { id: 'alice/notes' };");
+        address[] memory notesPtrs = _writeChunks("export default { id: 'alice/notes' };");
         vm.prank(alice);
-        (bytes32 notesId, ) = registry.publishModule(_customNotesInput("alice/notes@1.js", "Notes"));
+        (bytes32 notesId, ) = registry.publishModule(_customNotesInput(notesPtrs, "Notes"));
 
-        // Alice spins up template 0 + extra official/board + her custom alice/notes,
-        // and overrides Chat historyMode to "ephemeral" at creation time!
         ModuleRef[] memory extras = new ModuleRef[](2);
         extras[0] = ModuleRef(boardId, 1);
         extras[1] = ModuleRef(notesId, 1);
@@ -209,7 +336,6 @@ contract ModulethTest is Test {
         assertEq(headers.length, 2);
         assertEq(headers[0].value, "text/html; charset=utf-8");
         assertEq(headers[1].key, "Content-Security-Policy");
-        // App includes trystero (CAP_TRANSPORT), so connect-src permits wss:, and frame-ancestors 'none' is set
         assertTrue(LibString.contains(headers[1].value, "connect-src 'self' wss:"));
         assertTrue(LibString.contains(headers[1].value, "frame-ancestors 'none'"));
         assertFalse(LibString.contains(headers[1].value, "'unsafe-inline'\""));
@@ -218,7 +344,10 @@ contract ModulethTest is Test {
         // XSS string must be escaped both in <title> and inside #moduleth-boot JSON
         assertFalse(LibString.contains(html, "</script><script>alert(1)"));
         assertTrue(LibString.contains(html, "\\u003c/script\\u003e"));
-        assertTrue(LibString.contains(html, "\"historyMode\":\\\"ephemeral\\\"") || LibString.contains(html, "\\\"historyMode\\\":\\\"ephemeral\\\""));
+        assertTrue(
+            LibString.contains(html, "\"historyMode\":\\\"ephemeral\\\"") ||
+                LibString.contains(html, "\\\"historyMode\\\":\\\"ephemeral\\\"")
+        );
         // Implicit admin module included while unfrozen
         assertTrue(LibString.contains(html, "\"adminEntry\":\"@moduleth/admin\""));
         // Deduplicated preact specifier appears once in importmap
@@ -238,6 +367,15 @@ contract ModulethTest is Test {
         assertEq(assetHeaders[0].value, "application/javascript");
         assertEq(assetHeaders[1].key, "Content-Encoding");
         assertEq(assetHeaders[1].value, "gzip");
+
+        // Verify ERC-5219 GET /manifests/official/chat.json
+        string[] memory manifestPath = new string[](3);
+        manifestPath[0] = "manifests";
+        manifestPath[1] = "official";
+        manifestPath[2] = "chat.json";
+        (uint16 manCode, string memory manBody, ) = app.request(manifestPath, new KeyValue[](0));
+        assertEq(manCode, 200);
+        assertEq(manBody, "{\"options\":[\"historyMode\"]}");
 
         // Verify BoardExtension access control (OwnerOnly vs Anyone)
         vm.prank(bob);
@@ -265,10 +403,10 @@ contract ModulethTest is Test {
 
     function testUpgradeBrokenExtensionRemovalAndFreeze() public {
         RevertingUninstallExtension badExt = new RevertingUninstallExtension();
-        fileStore.createFile("alice/bad@1.js", "export default {};");
+        address[] memory badPtrs = _writeChunks("export default {};");
 
         AssetRef[] memory assets = new AssetRef[](1);
-        assets[0] = AssetRef("modules/alice/bad@1.js", "alice/bad@1.js", "application/javascript", false);
+        assets[0] = AssetRef("modules/alice/bad@1.js", badPtrs, "application/javascript", false);
         ImportEntry[] memory imports = new ImportEntry[](1);
         imports[0] = ImportEntry("@alice/bad", "modules/alice/bad@1.js");
 
@@ -280,7 +418,7 @@ contract ModulethTest is Test {
                 kind: ModuleKind.Tab,
                 label: "Bad Ext",
                 entrySpecifier: "@alice/bad",
-                manifestEthfsFile: "",
+                manifestPointers: new address[](0),
                 provides: new bytes32[](0),
                 requires: new bytes32[](0),
                 extension: address(badExt),
@@ -305,9 +443,9 @@ contract ModulethTest is Test {
         assertTrue(badExt.installed());
 
         // Publish official/chat v2 and upgrade app while removing badModId (whose onUninstall reverts!)
-        fileStore.createFile("official/chat@2.js.gz", string(abi.encodePacked(hex"1f8b08", "chat-v2")));
+        address[] memory chatV2Ptrs = _writeChunks(abi.encodePacked(hex"1f8b08", "chat-v2"));
         vm.prank(admin);
-        (, uint32 chatV2) = registry.publishModule(_chatV2Input());
+        (, uint32 chatV2) = registry.publishModule(_chatV2Input(chatV2Ptrs));
         assertEq(chatV2, 2);
 
         ModuleRef[] memory upgraded = new ModuleRef[](3);
@@ -338,7 +476,6 @@ contract ModulethTest is Test {
         // Guard: standalone inline loader hardcodes rawAsset(string) selector 0xf494a84a
         assertEq(ModulethApp.rawAsset.selector, bytes4(0xf494a84a));
 
-        // 1. Spawn a custom local-only app (core + board, NO transport/rpc/wasm) born frozen in creation tx
         ModuleRef[] memory localMods = new ModuleRef[](2);
         localMods[0] = ModuleRef(coreId, 1);
         localMods[1] = ModuleRef(boardId, 1);
@@ -361,39 +498,41 @@ contract ModulethTest is Test {
         vm.expectRevert(ModulethApp.AppIsFrozen.selector);
         frozenApp.setTitle("Immutable Forever");
 
-        // Verify strict capability-derived CSP: connect-src 'self' only, no wss:, no wasm-unsafe-eval
         (, string memory localHtml, KeyValue[] memory localHeaders) = frozenApp.request(
             new string[](0),
             new KeyValue[](0)
         );
-        assertTrue(LibString.contains(localHeaders[1].value, "connect-src 'self'; script-src 'self' 'sha256-"));
+        assertTrue(
+            LibString.contains(localHeaders[1].value, "connect-src 'self'; script-src 'self' 'sha256-")
+        );
         assertFalse(LibString.contains(localHeaders[1].value, "wss:"));
         assertFalse(LibString.contains(localHeaders[1].value, "wasm-unsafe-eval"));
         assertFalse(LibString.contains(localHtml, "\"adminEntry\""));
 
-        // Verify ERC-8244 standalone html() + rawAsset()
         string memory standalone = frozenApp.html();
         assertTrue(LibString.contains(standalone, "id=\"moduleth-boot\""));
         assertTrue(LibString.contains(standalone, "id=\"moduleth-bundle-map\""));
         assertTrue(LibString.contains(standalone, "script-src blob:; connect-src 'none'"));
-        // Deduplicated vendor/preact@10.js asset appears once in standalone bundle map
         assertEq(_countOccurrences(standalone, "\"path\":\"vendor/preact@10.js\""), 1);
 
         bytes memory rawCore = frozenApp.rawAsset("modules/official/core@1.js");
         assertEq(rawCore, abi.encodePacked(hex"1f8b08", "core-kernel-v1"));
 
         vm.expectRevert(
-            abi.encodeWithSelector(ModulethApp.AssetNotFound.selector, "modules/official/admin@1.js")
+            abi.encodeWithSelector(
+                ModulethApp.AssetNotFound.selector,
+                "modules/official/admin@1.js"
+            )
         );
-        frozenApp.rawAsset("modules/official/admin@1.js"); // Frozen app does not expose implicit admin asset
+        frozenApp.rawAsset("modules/official/admin@1.js");
 
-        // 2. Verify WASM capability unlocks 'wasm-unsafe-eval' and renounceAndFreeze() zeroes owner
-        fileStore.createFile("alice/zk@1.wasm.gz", string(abi.encodePacked(hex"1f8b08", "wasm-bytes")));
-        fileStore.createFile("alice/zk@1.js", "export default {};");
+        // Verify WASM capability unlocks 'wasm-unsafe-eval' and renounceAndFreeze() zeroes owner
+        address[] memory zkWasmPtrs = _writeChunks(abi.encodePacked(hex"1f8b08", "wasm-bytes"));
+        address[] memory zkJsPtrs = _writeChunks("export default {};");
 
         AssetRef[] memory wasmAssets = new AssetRef[](2);
-        wasmAssets[0] = AssetRef("modules/alice/zk@1.wasm", "alice/zk@1.wasm.gz", "application/wasm", true);
-        wasmAssets[1] = AssetRef("modules/alice/zk@1.js", "alice/zk@1.js", "application/javascript", false);
+        wasmAssets[0] = AssetRef("modules/alice/zk@1.wasm", zkWasmPtrs, "application/wasm", true);
+        wasmAssets[1] = AssetRef("modules/alice/zk@1.js", zkJsPtrs, "application/javascript", false);
         ImportEntry[] memory wasmImports = new ImportEntry[](1);
         wasmImports[0] = ImportEntry("@alice/zk", "modules/alice/zk@1.js");
 
@@ -405,7 +544,7 @@ contract ModulethTest is Test {
                 kind: ModuleKind.Tab,
                 label: "ZK Prover",
                 entrySpecifier: "@alice/zk",
-                manifestEthfsFile: "",
+                manifestPointers: new address[](0),
                 provides: new bytes32[](0),
                 requires: new bytes32[](0),
                 extension: address(0),
@@ -448,10 +587,35 @@ contract ModulethTest is Test {
                              TEST FIXTURES
     //////////////////////////////////////////////////////////////*/
 
-    function _coreInput() internal pure returns (ModuleInput memory) {
+    function _writeChunks(bytes memory data) internal returns (address[] memory pointers) {
+        uint256 numChunks = (data.length + MAX_CHUNK - 1) / MAX_CHUNK;
+        pointers = new address[](numChunks);
+        for (uint256 i = 0; i < numChunks; i++) {
+            uint256 start = i * MAX_CHUNK;
+            uint256 end = start + MAX_CHUNK > data.length ? data.length : start + MAX_CHUNK;
+            bytes memory chunk = bytes(LibString.slice(string(data), start, end));
+            address predicted = SSTORE2.predictCounterfactualAddress(
+                chunk,
+                CHUNK_SALT,
+                SAFE_SINGLETON_FACTORY
+            );
+            if (predicted.code.length == 0) {
+                bytes memory initCode = abi.encodePacked(
+                    bytes11(0x61000080600a3d393df300) |
+                        bytes11(bytes3(uint24(chunk.length + 1))),
+                    chunk
+                );
+                (bool ok, ) = SAFE_SINGLETON_FACTORY.call(abi.encodePacked(CHUNK_SALT, initCode));
+                require(ok, "chunk deploy failed");
+            }
+            pointers[i] = predicted;
+        }
+    }
+
+    function _coreInput() internal view returns (ModuleInput memory) {
         AssetRef[] memory assets = new AssetRef[](2);
-        assets[0] = AssetRef("vendor/preact@10.js", "vendor/preact@10.js.gz", "application/javascript", true);
-        assets[1] = AssetRef("modules/official/core@1.js", "official/core@1.js.gz", "application/javascript", true);
+        assets[0] = AssetRef("vendor/preact@10.js", preactPtrs, "application/javascript", true);
+        assets[1] = AssetRef("modules/official/core@1.js", corePtrs, "application/javascript", true);
 
         ImportEntry[] memory imports = new ImportEntry[](2);
         imports[0] = ImportEntry("preact", "vendor/preact@10.js");
@@ -460,46 +624,53 @@ contract ModulethTest is Test {
         bytes32[] memory provides = new bytes32[](1);
         provides[0] = CAP_KERNEL;
 
-        return ModuleInput({
-            namespace: "official",
-            slug: "core",
-            kind: ModuleKind.Kernel,
-            label: "Core Kernel",
-            entrySpecifier: "@moduleth/core",
-            manifestEthfsFile: "",
-            provides: provides,
-            requires: new bytes32[](0),
-            extension: address(0),
-            assets: assets,
-            imports: imports
-        });
+        return
+            ModuleInput({
+                namespace: "official",
+                slug: "core",
+                kind: ModuleKind.Kernel,
+                label: "Core Kernel",
+                entrySpecifier: "@moduleth/core",
+                manifestPointers: new address[](0),
+                provides: provides,
+                requires: new bytes32[](0),
+                extension: address(0),
+                assets: assets,
+                imports: imports
+            });
     }
 
-    function _adminInput() internal pure returns (ModuleInput memory) {
+    function _adminInput() internal view returns (ModuleInput memory) {
         AssetRef[] memory assets = new AssetRef[](1);
-        assets[0] = AssetRef("modules/official/admin@1.js", "official/admin@1.js.gz", "application/javascript", true);
+        assets[0] = AssetRef("modules/official/admin@1.js", adminPtrs, "application/javascript", true);
 
         ImportEntry[] memory imports = new ImportEntry[](1);
         imports[0] = ImportEntry("@moduleth/admin", "modules/official/admin@1.js");
 
-        return ModuleInput({
-            namespace: "official",
-            slug: "admin",
-            kind: ModuleKind.Service,
-            label: "Owner Admin",
-            entrySpecifier: "@moduleth/admin",
-            manifestEthfsFile: "",
-            provides: new bytes32[](0),
-            requires: new bytes32[](0),
-            extension: address(0),
-            assets: assets,
-            imports: imports
-        });
+        return
+            ModuleInput({
+                namespace: "official",
+                slug: "admin",
+                kind: ModuleKind.Service,
+                label: "Owner Admin",
+                entrySpecifier: "@moduleth/admin",
+                manifestPointers: new address[](0),
+                provides: new bytes32[](0),
+                requires: new bytes32[](0),
+                extension: address(0),
+                assets: assets,
+                imports: imports
+            });
     }
 
-    function _trysteroInput() internal pure returns (ModuleInput memory) {
+    function _trysteroInput() internal view returns (ModuleInput memory) {
         AssetRef[] memory assets = new AssetRef[](1);
-        assets[0] = AssetRef("modules/official/trystero@1.js", "official/trystero@1.js.gz", "application/javascript", true);
+        assets[0] = AssetRef(
+            "modules/official/trystero@1.js",
+            trysteroPtrs,
+            "application/javascript",
+            true
+        );
 
         ImportEntry[] memory imports = new ImportEntry[](1);
         imports[0] = ImportEntry("@moduleth/trystero", "modules/official/trystero@1.js");
@@ -507,25 +678,26 @@ contract ModulethTest is Test {
         bytes32[] memory provides = new bytes32[](1);
         provides[0] = CAP_TRANSPORT;
 
-        return ModuleInput({
-            namespace: "official",
-            slug: "trystero",
-            kind: ModuleKind.Service,
-            label: "Trystero Connectivity",
-            entrySpecifier: "@moduleth/trystero",
-            manifestEthfsFile: "",
-            provides: provides,
-            requires: new bytes32[](0),
-            extension: address(0),
-            assets: assets,
-            imports: imports
-        });
+        return
+            ModuleInput({
+                namespace: "official",
+                slug: "trystero",
+                kind: ModuleKind.Service,
+                label: "Trystero Connectivity",
+                entrySpecifier: "@moduleth/trystero",
+                manifestPointers: new address[](0),
+                provides: provides,
+                requires: new bytes32[](0),
+                extension: address(0),
+                assets: assets,
+                imports: imports
+            });
     }
 
-    function _chatInput(string memory label) internal pure returns (ModuleInput memory) {
+    function _chatInput(string memory label) internal view returns (ModuleInput memory) {
         AssetRef[] memory assets = new AssetRef[](2);
-        assets[0] = AssetRef("vendor/preact@10.js", "vendor/preact@10.js.gz", "application/javascript", true);
-        assets[1] = AssetRef("modules/official/chat@1.js", "official/chat@1.js.gz", "application/javascript", true);
+        assets[0] = AssetRef("vendor/preact@10.js", preactPtrs, "application/javascript", true);
+        assets[1] = AssetRef("modules/official/chat@1.js", chatPtrs, "application/javascript", true);
 
         ImportEntry[] memory imports = new ImportEntry[](2);
         imports[0] = ImportEntry("preact", "vendor/preact@10.js");
@@ -534,24 +706,25 @@ contract ModulethTest is Test {
         bytes32[] memory requires = new bytes32[](1);
         requires[0] = CAP_TRANSPORT;
 
-        return ModuleInput({
-            namespace: "official",
-            slug: "chat",
-            kind: ModuleKind.Tab,
-            label: label,
-            entrySpecifier: "@moduleth/chat",
-            manifestEthfsFile: "official/chat@1.manifest.json",
-            provides: new bytes32[](0),
-            requires: requires,
-            extension: address(0),
-            assets: assets,
-            imports: imports
-        });
+        return
+            ModuleInput({
+                namespace: "official",
+                slug: "chat",
+                kind: ModuleKind.Tab,
+                label: label,
+                entrySpecifier: "@moduleth/chat",
+                manifestPointers: chatManifestPtrs,
+                provides: new bytes32[](0),
+                requires: requires,
+                extension: address(0),
+                assets: assets,
+                imports: imports
+            });
     }
 
-    function _chatV2Input() internal pure returns (ModuleInput memory) {
+    function _chatV2Input(address[] memory v2Ptrs) internal pure returns (ModuleInput memory) {
         AssetRef[] memory assets = new AssetRef[](1);
-        assets[0] = AssetRef("modules/official/chat@2.js", "official/chat@2.js.gz", "application/javascript", true);
+        assets[0] = AssetRef("modules/official/chat@2.js", v2Ptrs, "application/javascript", true);
 
         ImportEntry[] memory imports = new ImportEntry[](1);
         imports[0] = ImportEntry("@moduleth/chat", "modules/official/chat@2.js");
@@ -559,66 +732,69 @@ contract ModulethTest is Test {
         bytes32[] memory requires = new bytes32[](1);
         requires[0] = CAP_TRANSPORT;
 
-        return ModuleInput({
-            namespace: "official",
-            slug: "chat",
-            kind: ModuleKind.Tab,
-            label: "Chat v2",
-            entrySpecifier: "@moduleth/chat",
-            manifestEthfsFile: "",
-            provides: new bytes32[](0),
-            requires: requires,
-            extension: address(0),
-            assets: assets,
-            imports: imports
-        });
+        return
+            ModuleInput({
+                namespace: "official",
+                slug: "chat",
+                kind: ModuleKind.Tab,
+                label: "Chat v2",
+                entrySpecifier: "@moduleth/chat",
+                manifestPointers: new address[](0),
+                provides: new bytes32[](0),
+                requires: requires,
+                extension: address(0),
+                assets: assets,
+                imports: imports
+            });
     }
 
     function _boardInput() internal view returns (ModuleInput memory) {
         AssetRef[] memory assets = new AssetRef[](1);
-        assets[0] = AssetRef("modules/official/board@1.js", "official/board@1.js", "application/javascript", false);
+        assets[0] = AssetRef("modules/official/board@1.js", boardPtrs, "application/javascript", false);
 
         ImportEntry[] memory imports = new ImportEntry[](1);
         imports[0] = ImportEntry("@moduleth/board", "modules/official/board@1.js");
 
-        return ModuleInput({
-            namespace: "official",
-            slug: "board",
-            kind: ModuleKind.Tab,
-            label: "Board",
-            entrySpecifier: "@moduleth/board",
-            manifestEthfsFile: "",
-            provides: new bytes32[](0),
-            requires: new bytes32[](0),
-            extension: address(boardExt),
-            assets: assets,
-            imports: imports
-        });
+        return
+            ModuleInput({
+                namespace: "official",
+                slug: "board",
+                kind: ModuleKind.Tab,
+                label: "Board",
+                entrySpecifier: "@moduleth/board",
+                manifestPointers: new address[](0),
+                provides: new bytes32[](0),
+                requires: new bytes32[](0),
+                extension: address(boardExt),
+                assets: assets,
+                imports: imports
+            });
     }
 
     function _customNotesInput(
-        string memory ethfsFile,
+        address[] memory ptrs,
         string memory label
     ) internal pure returns (ModuleInput memory) {
         AssetRef[] memory assets = new AssetRef[](1);
-        assets[0] = AssetRef("modules/alice/notes.js", ethfsFile, "application/javascript", false);
+        assets[0] = AssetRef("modules/alice/notes.js", ptrs, "application/javascript", false);
 
         ImportEntry[] memory imports = new ImportEntry[](1);
         imports[0] = ImportEntry("@alice/notes", "modules/alice/notes.js");
 
-        return ModuleInput({
-            namespace: "alice",
-            slug: "notes",
-            kind: ModuleKind.Tab,
-            label: label,
-            entrySpecifier: "@alice/notes",
-            manifestEthfsFile: "",
-            provides: new bytes32[](0),
-            requires: new bytes32[](0),
-            extension: address(0),
-            assets: assets,
-            imports: imports
-        });
+        return
+            ModuleInput({
+                namespace: "alice",
+                slug: "notes",
+                kind: ModuleKind.Tab,
+                label: label,
+                entrySpecifier: "@alice/notes",
+                manifestPointers: new address[](0),
+                provides: new bytes32[](0),
+                requires: new bytes32[](0),
+                extension: address(0),
+                assets: assets,
+                imports: imports
+            });
     }
 
     function _countOccurrences(string memory haystack, string memory needle) internal pure returns (uint256 count) {

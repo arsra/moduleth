@@ -21,6 +21,7 @@ import {
   type BoardPostingPolicy,
   type BoardPostItem,
 } from "./board-abi.ts";
+import { ensureWalletChain } from "./chain-switch.ts";
 import type { RpcService, RpcStatus } from "./types.ts";
 
 const ZERO_ADDRESS = "0x0000000000000000000000000000000000000000";
@@ -46,18 +47,6 @@ function resolveWalletProvider(
   if (ctx.identity.activeProvider) return ctx.identity.activeProvider;
   const discovered = ctx.identity.discoverWallets();
   return discovered[0]?.provider || null;
-}
-
-async function ensureWalletChain(
-  provider: EIP1193Provider,
-  targetChainId: number
-): Promise<void> {
-  const curHex = (await provider.request({ method: "eth_chainId" })) as string;
-  if (Number.parseInt(curHex, 16) === targetChainId) return;
-  await provider.request({
-    method: "wallet_switchEthereumChain",
-    params: [{ chainId: `0x${targetChainId.toString(16)}` }],
-  });
 }
 
 function BoardView({

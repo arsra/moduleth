@@ -6,14 +6,14 @@ import {
   contentToInitCode,
   gzipBuffer,
   predictChunkPointer,
-  splitIntoEthFSChunks,
+  splitIntoSSTORE2Chunks,
 } from "../src/index.ts";
 import { gunzipSync } from "node:zlib";
 
 const sample = new Uint8Array(MAX_SSTORE2_CHUNK_SIZE + 128);
 for (let i = 0; i < sample.length; i++) sample[i] = i & 0xff;
 
-const chunks = splitIntoEthFSChunks(sample);
+const chunks = splitIntoSSTORE2Chunks(sample);
 assert.equal(chunks.length, 2);
 assert.equal(chunks[0].length, MAX_SSTORE2_CHUNK_SIZE);
 assert.equal(chunks[1].length, 128);
@@ -27,8 +27,8 @@ const ptr1 = predictChunkPointer(chunks[0]);
 const ptr2 = predictChunkPointer(chunks[0]);
 assert.equal(ptr1, ptr2);
 
-const gz = gzipBuffer("hello moduleth ethfs");
-assert.equal(gunzipSync(gz).toString("utf8"), "hello moduleth ethfs");
+const gz = gzipBuffer("hello moduleth sstore2");
+assert.equal(gunzipSync(gz).toString("utf8"), "hello moduleth sstore2");
 
 assert.equal(computeModuleId("official", "core").length, 66);
 assert.equal(computeCapabilityId("transport").length, 66);

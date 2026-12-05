@@ -13,7 +13,7 @@ interface InspectorConfig {
 }
 
 function InspectorView({ ctx }: { ctx: AppContext<InspectorConfig> }) {
-  const [message, setMessage] = useState("Hello from EthFS bytecode!");
+  const [message, setMessage] = useState("Hello from SSTORE2 bytecode!");
   const [lastEnvelope, setLastEnvelope] = useState<{
     env: SignedEnvelope<{ text: string }>;
     verified: VerifiedSender;
@@ -47,7 +47,7 @@ function InspectorView({ ctx }: { ctx: AppContext<InspectorConfig> }) {
         </h2>
         <p style={{ margin: 0, color: "var(--muted)", fontSize: "0.88rem" }}>
           {ctx.config.welcomeNote ||
-            "This Preact UI module and its shared Preact vendor runtime were lazy-loaded directly from EthFS SSTORE2 contract bytecode via ERC-5219 + ERC-7618 gzip."}
+            "This Preact UI module and its shared Preact vendor runtime were lazy-loaded directly from SSTORE2 contract bytecode chunks via ERC-5219 + ERC-7618 gzip."}
         </p>
       </div>
 
@@ -73,10 +73,10 @@ function InspectorView({ ctx }: { ctx: AppContext<InspectorConfig> }) {
               marginTop: "0.65rem",
             }}
           >
-            EthFS FileStore
+            ModuleRegistry
           </div>
           <code style={{ fontSize: "0.8rem", wordBreak: "break-all" }}>
-            {ctx.boot.fileStoreAddress}
+            {ctx.boot.registryAddress}
           </code>
         </div>
 

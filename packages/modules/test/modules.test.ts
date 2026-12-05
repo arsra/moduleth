@@ -18,7 +18,6 @@ import {
 } from "@moduleth/core/eth-crypto";
 import {
   boardExtensionAbi,
-  fileStoreAbi,
   moduleRegistryAbi,
   modulethAppAbi,
 } from "../../ethfs-utils/src/index.ts";
@@ -47,13 +46,14 @@ import {
   encodeFreeze,
   encodeGetModuleSummaries,
   encodeGetModuleVersion,
-  encodeReadFile,
+  encodeReadModuleManifest,
   encodeRenounceAndFreeze,
   encodeSetModuleConfig,
   encodeSetModules,
   encodeSetTitle,
   encodeValidateComposition,
 } from "../src/admin-abi.ts";
+import { ensureWalletChain } from "../src/chain-switch.ts";
 import {
   AUTOMERGE_WASM_GATEWAY_URL,
   AUTOMERGE_WASM_ROUTE,
@@ -843,18 +843,18 @@ assert.equal(
   })
 );
 assert.equal(
-  encodeReadFile("official/chat@1.manifest.json"),
+  encodeReadModuleManifest(modIdB, 1),
   encodeFunctionData({
-    abi: fileStoreAbi,
-    functionName: "readFile",
-    args: ["official/chat@1.manifest.json"],
+    abi: moduleRegistryAbi,
+    functionName: "readModuleManifest",
+    args: [modIdB, 1],
   })
 );
 
 // Verify ABI decoders against viem encodeFunctionResult
 const encodedManifestResult = encodeFunctionResult({
-  abi: fileStoreAbi,
-  functionName: "readFile",
+  abi: moduleRegistryAbi,
+  functionName: "readModuleManifest",
   result: '{"id":"official/chat","version":1}',
 });
 assert.equal(
@@ -907,6 +907,7 @@ assert.deepEqual(decodeModuleSummariesResult(encodedSummariesResult), [
   },
 ]);
 
+const sampleChunkPtr = "0x2222222222222222222222222222222222222222";
 const encodedVerResult = encodeFunctionResult({
   abi: moduleRegistryAbi,
   functionName: "getModuleVersion",
@@ -918,7 +919,7 @@ const encodedVerResult = encodeFunctionResult({
     kind: 2,
     label: "Chat",
     entrySpecifier: "@moduleth/chat",
-    manifestEthfsFile: "official/chat@1.manifest.json",
+    manifestPointers: [sampleChunkPtr],
     provides: [],
     requires: [("0x" + "aa".repeat(32)) as Hex],
     extension: "0x0000000000000000000000000000000000000000",
@@ -930,9 +931,34 @@ const encodedVerResult = encodeFunctionResult({
   },
 });
 const decodedVer = decodeModuleVersionMetadata(encodedVerResult);
-assert.equal(decodedVer.manifestEthfsFile, "official/chat@1.manifest.json");
+assert.deepEqual(decodedVer.manifestPointers, [sampleChunkPtr]);
 assert.equal(decodedVer.kind, "tab");
 assert.equal(decodedVer.requires.length, 1);
+
+// Verify EIP-3326 wallet_switchEthereumChain + 4902 wallet_addEthereumChain fallback
+{
+  const calls: Array<{ method: string; params?: unknown[] }> = [];
+  await ensureWalletChain(
+    {
+      async request(req) {
+        calls.push(req);
+        if (req.method === "eth_chainId") return "0x1";
+        if (req.method === "wallet_switchEthereumChain") {
+          throw Object.assign(new Error("Unrecognized chain ID"), { code: 4902 });
+        }
+        return null;
+      },
+    },
+    84532
+  );
+  assert.equal(calls.length, 3);
+  assert.equal(calls[1].method, "wallet_switchEthereumChain");
+  assert.equal(calls[2].method, "wallet_addEthereumChain");
+  assert.equal(
+    (calls[2].params?.[0] as { chainId: string; chainName: string }).chainName,
+    "Base Sepolia"
+  );
+}
 
 /*//////////////////////////////////////////////////////////////
      4. AUTOMERGE WASM CRDT SYNC & COLLABORATIVE WHITEBOARD

@@ -10,7 +10,7 @@ export const SELECTORS = {
   getModuleSummaries: "0xa9cef722",
   getModuleVersion: "0xa91c8d4f",
   validateComposition: "0xefc8dcb3",
-  readFile: "0x60f9bb11",
+  readModuleManifest: "0x4a44e3cd",
   moduleConfigs: "0x4e42c5ff",
 } as const;
 
@@ -43,7 +43,7 @@ export interface RegistryModuleDetail {
   kind: "kernel" | "service" | "tab";
   label: string;
   entrySpecifier: string;
-  manifestEthfsFile: string;
+  manifestPointers: string[];
   provides: string[];
   requires: string[];
   extension: string;
@@ -212,8 +212,15 @@ export function encodeValidateComposition(modules: ModuleRefInput[]): string {
   );
 }
 
-export function encodeReadFile(filename: string): string {
-  return `${SELECTORS.readFile}${padUintWord(32)}${encodeDynamicString(filename)}`;
+export function encodeReadModuleManifest(
+  moduleId: string,
+  version: number
+): string {
+  return (
+    SELECTORS.readModuleManifest +
+    padBytes32Word(moduleId) +
+    padUintWord(version)
+  );
 }
 
 export function encodeModuleConfigs(moduleId: string): string {
@@ -280,6 +287,17 @@ function readBytes32ArrayAt(bytes: Uint8Array, byteOffset: number): string[] {
   let cursor = byteOffset + 32;
   for (let i = 0; i < len; i++) {
     out.push(readBytes32Hex(bytes, cursor));
+    cursor += 32;
+  }
+  return out;
+}
+
+function readAddressArrayAt(bytes: Uint8Array, byteOffset: number): string[] {
+  const len = readUint(bytes, byteOffset);
+  const out: string[] = [];
+  let cursor = byteOffset + 32;
+  for (let i = 0; i < len; i++) {
+    out.push(readAddressHex(bytes, cursor));
     cursor += 32;
   }
   return out;
@@ -362,7 +380,7 @@ export function decodeModuleVersionMetadata(
     kind,
     label: readDynamicStringAt(bytes, t + labelOff),
     entrySpecifier: readDynamicStringAt(bytes, t + entryOff),
-    manifestEthfsFile: readDynamicStringAt(bytes, t + manifestOff),
+    manifestPointers: readAddressArrayAt(bytes, t + manifestOff),
     provides: readBytes32ArrayAt(bytes, t + providesOff),
     requires: readBytes32ArrayAt(bytes, t + requiresOff),
     extension,

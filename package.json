@@ -10,6 +10,9 @@
     "size:contracts": "forge build --root contracts --sizes",
     "test": "pnpm test:contracts && pnpm -r --filter './packages/*' test",
     "seed:local": "node --import tsx scripts/seed-local.ts",
+    "deploy": "node --import tsx scripts/deploy.ts",
+    "deploy:sepolia": "node --import tsx scripts/deploy.ts --network sepolia",
+    "deploy:base-sepolia": "node --import tsx scripts/deploy.ts --network base-sepolia",
     "verify:spine": "node --import tsx scripts/verify-spine.ts",
     "dev:host": "pnpm --filter @moduleth/web-host dev",
     "dev:spine": "node --import tsx scripts/dev-spine.ts"

@@ -3,7 +3,6 @@ pragma solidity ^0.8.26;
 
 import {Ownable} from "solady/auth/Ownable.sol";
 import {SSTORE2} from "solady/utils/SSTORE2.sol";
-import {IFileStore} from "ethfs/IFileStore.sol";
 import {
     AssetRef,
     ImportEntry,
@@ -13,14 +12,13 @@ import {
     ModuleRef,
     ModuleSummary
 } from "./types/ModuleTypes.sol";
+import {SSTORE2ChunkReader} from "./utils/SSTORE2ChunkReader.sol";
 
-/// @title ModuleRegistry — Append-only namespaced EthFS module catalog & capability graph validator
+/// @title ModuleRegistry — Append-only namespaced SSTORE2 module catalog & capability graph validator
 contract ModuleRegistry is Ownable {
     bytes32 public constant OFFICIAL_NAMESPACE_HASH = keccak256("official");
     bytes32 public constant ADMIN_MODULE_ID = keccak256("official/admin");
     bytes32 public constant CAP_KERNEL = keccak256("kernel");
-
-    address public immutable fileStore;
 
     mapping(bytes32 namespaceHash => address owner) public namespaceOwners;
     mapping(bytes32 moduleId => uint32 latestVer) public latestVersion;
@@ -42,15 +40,13 @@ contract ModuleRegistry is Ownable {
     error InvalidIdentifier(string value);
     error NamespaceAlreadyClaimed(string namespace);
     error UnauthorizedNamespace(string namespace);
-    error EthFSFileMissing(string filename);
     error EmptyModuleList();
     error DuplicateModule(bytes32 moduleId);
     error ModuleVersionNotFound(bytes32 moduleId, uint32 version);
     error MissingKernelModule();
     error MissingCapability(bytes32 moduleId, bytes32 requiredCapability);
 
-    constructor(address _fileStore, address _initialOwner) {
-        fileStore = _fileStore;
+    constructor(address _initialOwner) {
         _initializeOwner(_initialOwner);
     }
 
@@ -100,14 +96,11 @@ contract ModuleRegistry is Ownable {
             }
         }
 
-        IFileStore store = IFileStore(fileStore);
         for (uint256 i = 0; i < input.assets.length; i++) {
-            if (!store.fileExists(input.assets[i].ethfsFilename)) {
-                revert EthFSFileMissing(input.assets[i].ethfsFilename);
-            }
+            SSTORE2ChunkReader.validatePointers(input.assets[i].pointers);
         }
-        if (bytes(input.manifestEthfsFile).length > 0 && !store.fileExists(input.manifestEthfsFile)) {
-            revert EthFSFileMissing(input.manifestEthfsFile);
+        if (input.manifestPointers.length > 0) {
+            SSTORE2ChunkReader.validateOptionalPointers(input.manifestPointers);
         }
 
         moduleId = computeModuleId(input.namespace, input.slug);
@@ -125,7 +118,7 @@ contract ModuleRegistry is Ownable {
             kind: input.kind,
             label: input.label,
             entrySpecifier: input.entrySpecifier,
-            manifestEthfsFile: input.manifestEthfsFile,
+            manifestPointers: input.manifestPointers,
             provides: input.provides,
             requires: input.requires,
             extension: input.extension,
@@ -159,6 +152,16 @@ contract ModuleRegistry is Ownable {
             revert ModuleVersionNotFound(moduleId, version);
         }
         return abi.decode(SSTORE2.read(ptr), (ModuleRecord));
+    }
+
+    /// @notice Reads and concatenates the SSTORE2 JSON manifest for `(moduleId, version)` (or "" if none)
+    function readModuleManifest(
+        bytes32 moduleId,
+        uint32 version
+    ) external view returns (string memory) {
+        ModuleRecord memory rec = getModuleVersion(moduleId, version);
+        if (rec.manifestPointers.length == 0) return "";
+        return SSTORE2ChunkReader.readString(rec.manifestPointers);
     }
 
     function getModuleSummary(bytes32 moduleId) external view returns (ModuleSummary memory) {

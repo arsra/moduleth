@@ -8,13 +8,11 @@ import {
 } from "@moduleth/core";
 import {
   decodeModuleSummariesResult,
-  decodeModuleVersionMetadata,
   decodeStringResult,
   deriveExtensionCalldata,
   encodeFreeze,
   encodeGetModuleSummaries,
-  encodeGetModuleVersion,
-  encodeReadFile,
+  encodeReadModuleManifest,
   encodeRenounceAndFreeze,
   encodeSetModuleConfig,
   encodeSetModules,
@@ -24,6 +22,7 @@ import {
   type ModuleRefInput,
   type RegistryModuleSummary,
 } from "./admin-abi.ts";
+import { ensureWalletChain } from "./chain-switch.ts";
 import type { ConfigPropertySchema, ModuleManifest } from "./types.ts";
 
 const ADMIN_SLUG = "official/admin";
@@ -46,30 +45,13 @@ function resolveOwnerProvider(ctx: AppContext): EIP1193Provider | null {
   return wallets[0]?.provider || null;
 }
 
-async function ensureChain(
-  provider: EIP1193Provider,
-  targetChainId: number
-): Promise<void> {
-  const currentHex = (await provider.request({
-    method: "eth_chainId",
-  })) as string;
-  const currentId = Number.parseInt(currentHex, 16);
-  if (currentId === targetChainId) return;
-
-  const targetHex = `0x${targetChainId.toString(16)}`;
-  await provider.request({
-    method: "wallet_switchEthereumChain",
-    params: [{ chainId: targetHex }],
-  });
-}
-
 async function ethCall(
   provider: EIP1193Provider,
   chainId: number,
   to: string,
   data: string
 ): Promise<string> {
-  await ensureChain(provider, chainId);
+  await ensureWalletChain(provider, chainId);
   const res = (await provider.request({
     method: "eth_call",
     params: [{ to, data }, "latest"],
@@ -84,7 +66,7 @@ async function sendOwnerTx(
   to: string,
   data: string
 ): Promise<string> {
-  await ensureChain(provider, chainId);
+  await ensureWalletChain(provider, chainId);
   const txHash = (await provider.request({
     method: "eth_sendTransaction",
     params: [{ from, to, data }],
@@ -128,25 +110,17 @@ async function fetchModuleManifest(
     } catch {}
   }
 
-  // 2. Fallback to ModuleRegistry.getModuleVersion -> FileStore.readFile(manifestEthfsFile)
+  // 2. Fallback to ModuleRegistry.readModuleManifest(moduleId, version)
   if (!provider) return null;
   try {
-    const verHex = await ethCall(
+    const rawManifestHex = await ethCall(
       provider,
       ctx.boot.chainId,
       ctx.boot.registryAddress,
-      encodeGetModuleVersion(moduleId, version)
+      encodeReadModuleManifest(moduleId, version)
     );
-    const meta = decodeModuleVersionMetadata(verHex);
-    if (!meta.manifestEthfsFile) return null;
-
-    const rawFileHex = await ethCall(
-      provider,
-      ctx.boot.chainId,
-      ctx.boot.fileStoreAddress,
-      encodeReadFile(meta.manifestEthfsFile)
-    );
-    const rawJson = decodeStringResult(rawFileHex);
+    const rawJson = decodeStringResult(rawManifestHex);
+    if (!rawJson) return null;
     return JSON.parse(rawJson) as ModuleManifest;
   } catch {
     return null;
