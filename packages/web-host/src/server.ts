@@ -6,6 +6,7 @@ import {
   type Address,
   type Hex,
   createPublicClient,
+  fallback,
   http,
   isAddress,
 } from "viem";
@@ -113,14 +114,49 @@ export function parseSubdomainTarget(
 }
 
 export function createGatewayServer(opts: GatewayOptions = {}) {
-  const rpcMap: Record<number, string> = {
-    1: process.env.ETH_RPC_URL || "https://ethereum-rpc.publicnode.com",
-    11155111: process.env.SEPOLIA_RPC_URL || "https://ethereum-sepolia-rpc.publicnode.com",
-    31337: process.env.ANVIL_RPC_URL || "http://127.0.0.1:8545",
-    84532: process.env.BASE_SEPOLIA_RPC_URL || "https://sepolia.base.org",
-    8453: process.env.BASE_RPC_URL || "https://mainnet.base.org",
-    ...opts.rpcOverrides,
+  const defaultRpcPools: Record<number, string[]> = {
+    1: [
+      process.env.ETH_RPC_URL || "",
+      "https://ethereum-rpc.publicnode.com",
+      "https://eth.drpc.org",
+      "https://1rpc.io/eth",
+    ],
+    11155111: [
+      process.env.SEPOLIA_RPC_URL || "",
+      "https://ethereum-sepolia-rpc.publicnode.com",
+      "https://sepolia.drpc.org",
+    ],
+    31337: [process.env.ANVIL_RPC_URL || "http://127.0.0.1:8545"],
+    84532: [
+      process.env.BASE_SEPOLIA_RPC_URL || "",
+      "https://base-sepolia-rpc.publicnode.com",
+      "https://base-sepolia.drpc.org",
+      "https://sepolia.base.org",
+    ],
+    8453: [
+      process.env.BASE_RPC_URL || "",
+      "https://base-rpc.publicnode.com",
+      "https://base.drpc.org",
+      "https://1rpc.io/base",
+      "https://mainnet.base.org",
+    ],
   };
+
+  function resolveChainRpcUrls(chainId: number): string[] {
+    const override = opts.rpcOverrides?.[chainId];
+    if (override) return [override];
+    const rawList = defaultRpcPools[chainId] || [];
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const u of rawList) {
+      const clean = u.trim();
+      if (clean && !seen.has(clean)) {
+        seen.add(clean);
+        out.push(clean);
+      }
+    }
+    return out;
+  }
 
   const clients = new Map<number, ReturnType<typeof createPublicClient>>();
   const immutableCache = new Map<string, CachedAsset>();
@@ -151,11 +187,13 @@ export function createGatewayServer(opts: GatewayOptions = {}) {
   function getClient(chainId: number) {
     let client = clients.get(chainId);
     if (!client) {
-      const rpcUrl = rpcMap[chainId];
-      if (!rpcUrl) {
+      const urls = resolveChainRpcUrls(chainId);
+      if (urls.length === 0) {
         throw new Error(`Unsupported chainId ${chainId} (no RPC configured)`);
       }
-      client = createPublicClient({ transport: http(rpcUrl) });
+      const transport =
+        urls.length === 1 ? http(urls[0]) : fallback(urls.map((u) => http(u)));
+      client = createPublicClient({ transport });
       clients.set(chainId, client);
     }
     return client;

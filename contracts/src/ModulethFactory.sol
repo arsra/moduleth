@@ -343,7 +343,8 @@ contract ModulethFactory is Ownable, IERC5219, IERC8244 {
         buf.p("</strong> | Spawned apps: <strong>");
         buf.p(bytes(LibString.toString(_allApps.length)));
         buf.p("</strong></p><ul>");
-        for (uint256 i = 0; i < _allApps.length; i++) {
+        uint256 start = _allApps.length > 50 ? _allApps.length - 50 : 0;
+        for (uint256 i = start; i < _allApps.length; i++) {
             buf.p("<li>");
             buf.p(bytes(JsonEscape.escapeHtml(_allApps[i].initialTitle)));
             buf.p(" &mdash; <code>");

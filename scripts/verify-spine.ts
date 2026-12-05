@@ -334,6 +334,17 @@ try {
       "Expected attachment Content-Disposition on standalone download"
     );
     const standaloneHtml = await standaloneRes.text();
+    const inlineLoaderMatch = standaloneHtml.match(
+      /<\/div><script>([\s\S]*?)<\/script><\/body>/
+    );
+    assert(inlineLoaderMatch, "Missing standalone inline loader script");
+    // Ensure STANDALONE_LOADER_JS is valid JS syntax and prioritizes publicnode ahead of *.base.org
+    new Function(inlineLoaderMatch[1]);
+    assert(
+      inlineLoaderMatch[1].indexOf("https://base-rpc.publicnode.com") <
+        inlineLoaderMatch[1].indexOf("https://mainnet.base.org"),
+      "Expected publicnode ahead of mainnet.base.org in standalone loader"
+    );
     const bundleMapMatch = standaloneHtml.match(
       /<script id="moduleth-bundle-map" type="application\/json">([\s\S]*?)<\/script>/
     );

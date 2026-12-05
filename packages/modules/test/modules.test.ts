@@ -1115,6 +1115,22 @@ for (const cid of [31337, 8453, 84532, 1, 11155111]) {
   );
 }
 assert.equal(DEFAULT_PUBLIC_RPC_POOLS[31337][0], "http://127.0.0.1:8545");
+assert.equal(
+  DEFAULT_PUBLIC_RPC_POOLS[8453][0],
+  "https://base-rpc.publicnode.com"
+);
+assert.equal(
+  DEFAULT_PUBLIC_RPC_POOLS[8453].at(-1),
+  "https://mainnet.base.org"
+);
+assert.equal(
+  DEFAULT_PUBLIC_RPC_POOLS[84532][0],
+  "https://base-sepolia-rpc.publicnode.com"
+);
+assert.equal(
+  DEFAULT_PUBLIC_RPC_POOLS[84532].at(-1),
+  "https://sepolia.base.org"
+);
 
 assert.deepEqual(
   resolveRpcEndpointPool({

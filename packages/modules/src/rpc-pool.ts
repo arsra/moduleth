@@ -4,15 +4,15 @@ import type { RpcConfig, RpcService, RpcStatus } from "./types.ts";
 export const DEFAULT_PUBLIC_RPC_POOLS: Record<number, string[]> = {
   31337: ["http://127.0.0.1:8545"],
   8453: [
-    "https://mainnet.base.org",
     "https://base-rpc.publicnode.com",
     "https://base.drpc.org",
     "https://1rpc.io/base",
+    "https://mainnet.base.org",
   ],
   84532: [
-    "https://sepolia.base.org",
     "https://base-sepolia-rpc.publicnode.com",
     "https://base-sepolia.drpc.org",
+    "https://sepolia.base.org",
   ],
   1: [
     "https://ethereum-rpc.publicnode.com",
