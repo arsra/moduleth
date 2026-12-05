@@ -23,13 +23,16 @@ import {
   modulethAppAbi,
 } from "../../ethfs-utils/src/index.ts";
 import {
+  DEFAULT_MAX_RELAYS,
   buildJoinRoomOptions,
   canConnectWithPrivacySettings,
   computeDeterministicRoomId,
+  createRelayAttemptGuard,
   parseTurnCredentialsPayload,
   resolveRelayOnly,
   resolveRelays,
   shouldAutoConnectOnBoot,
+  type MinimalWebSocketLike,
 } from "../src/trystero-helpers.ts";
 import {
   createChatStore,
@@ -452,6 +455,117 @@ assert.deepEqual(
   ),
   { relays: ["wss://default.relay.io"], source: "default" }
 );
+
+// Default relay pool is capped at DEFAULT_MAX_RELAYS (3) instead of dialing all 30 relays
+const manyFallbacks = Array.from(
+  { length: 12 },
+  (_, i) => `wss://relay-${i + 1}.example.com/`
+);
+assert.equal(DEFAULT_MAX_RELAYS, 3);
+assert.deepEqual(
+  resolveRelays({}, { customRelays: [], turnServers: [] }, manyFallbacks),
+  {
+    relays: [
+      "wss://relay-1.example.com",
+      "wss://relay-2.example.com",
+      "wss://relay-3.example.com",
+    ],
+    source: "default",
+  }
+);
+assert.equal(
+  resolveRelays(
+    { maxRelays: 5 },
+    { customRelays: [], turnServers: [] },
+    manyFallbacks
+  ).relays.length,
+  5
+);
+
+// Relay attempt rate-limiter & max-retry circuit breaker
+{
+  let fakeNow = 100_000;
+  const createdSockets: MinimalWebSocketLike[] = [];
+  class FakeNativeWS implements MinimalWebSocketLike {
+    url: string;
+    readyState = 0;
+    onopen: ((ev?: unknown) => void) | null = null;
+    onclose: ((ev?: unknown) => void) | null = null;
+    onmessage: ((ev: { data: unknown }) => void) | null = null;
+    onerror: ((ev?: unknown) => void) | null = null;
+    constructor(url: string) {
+      this.url = url;
+      createdSockets.push(this);
+    }
+    send() {}
+    close() {
+      this.readyState = 3;
+    }
+  }
+
+  const guard = createRelayAttemptGuard({
+    maxRetries: 3,
+    minRetryMs: 1_000,
+    stableOpenMs: 5_000,
+    now: () => fakeNow,
+  });
+  guard.setTrackedRelays(["wss://flaky.relay.io"], {
+    maxRetries: 3,
+    minRetryMs: 1_000,
+  });
+  const GuardedWS = guard.wrapWebSocket(FakeNativeWS);
+
+  // Untracked URL passes straight through untouched
+  new GuardedWS("wss://untracked.example.com");
+  assert.equal(createdSockets.length, 1);
+  createdSockets.length = 0;
+
+  // Attempt #1 dials immediately at t=100_000 and fails handshake
+  const s1 = new GuardedWS("wss://flaky.relay.io");
+  assert.equal(createdSockets.length, 1);
+  createdSockets[0].onclose?.();
+  assert.equal(guard.getAttemptCount("wss://flaky.relay.io"), 1);
+
+  // Immediate re-dial 50ms later (e.g. visibilitychange tab switch) is held back by cooldown!
+  fakeNow += 50;
+  const sHeld = new GuardedWS("wss://flaky.relay.io");
+  assert.equal(createdSockets.length, 1, "Cooldown must prevent immediate re-dial");
+  sHeld.close(); // Caller closes before timer fires -> 0 network sockets opened!
+
+  // Attempt #2 after cooldown: opens briefly (Cloudflare edge 101) then drops 80ms later (< stableOpenMs) -> counts as failure #2
+  fakeNow += 2_000;
+  void s1;
+  new GuardedWS("wss://flaky.relay.io");
+  assert.equal(createdSockets.length, 2);
+  createdSockets[1].onopen?.();
+  fakeNow += 80;
+  createdSockets[1].onclose?.();
+  assert.equal(guard.getAttemptCount("wss://flaky.relay.io"), 2);
+  assert.deepEqual(guard.getTrippedRelays(), []);
+
+  // Attempt #3 fails -> trips circuit breaker at 3 strikes!
+  fakeNow += 2_000;
+  new GuardedWS("wss://flaky.relay.io");
+  assert.equal(createdSockets.length, 3);
+  createdSockets[2].onclose?.();
+  assert.equal(guard.getAttemptCount("wss://flaky.relay.io"), 3);
+  assert.deepEqual(guard.getTrippedRelays(), ["wss://flaky.relay.io"]);
+
+  // Attempts #4 and #5 are parked with ZERO NativeWS network dials!
+  fakeNow += 60_000;
+  const sParked1 = new GuardedWS("wss://flaky.relay.io");
+  const sParked2 = new GuardedWS("wss://flaky.relay.io");
+  assert.equal(createdSockets.length, 3, "Tripped relay must open 0 new sockets");
+  assert.equal(sParked1.readyState, 3);
+  assert.equal(sParked2.readyState, 3);
+
+  // Manual reconnect (resetAll) clears tripped state and allows fresh dial
+  guard.resetAll();
+  assert.deepEqual(guard.getTrippedRelays(), []);
+  fakeNow += 5_000;
+  new GuardedWS("wss://flaky.relay.io");
+  assert.equal(createdSockets.length, 4);
+}
 
 // Dual BYO TURN parsing + IP-privacy relay mode
 const parsedTurn = parseTurnCredentialsPayload({

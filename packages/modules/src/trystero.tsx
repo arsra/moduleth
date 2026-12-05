@@ -10,9 +10,11 @@ import {
 } from "trystero/nostr";
 import type { AppContext, CleanupFn, ModuleDefinition } from "@moduleth/core";
 import {
+  CURATED_DEFAULT_RELAYS,
   buildJoinRoomOptions,
   canConnectWithPrivacySettings,
   computeDeterministicRoomId,
+  createRelayAttemptGuard,
   fetchRemoteTurnServers,
   normalizeRelayUrls,
   parseRelayText,
@@ -20,6 +22,7 @@ import {
   resolveRelays,
   sanitizeTurnItem,
   shouldAutoConnectOnBoot,
+  type WebSocketConstructorLike,
 } from "./trystero-helpers.ts";
 import type {
   TransportChannel,
@@ -148,8 +151,20 @@ function createTransportService(
   const leaveListeners = new Set<(peerId: string) => void>();
   const gateListeners = new Set<() => void>();
   const channels = new Map<string, ChannelRecord>();
+  const fallbackPool = [...CURATED_DEFAULT_RELAYS, ...defaultRelayUrls];
+  let wsGuardInstalled = false;
 
-  const initRelays = resolveRelays(ctx.config, localSettings, defaultRelayUrls);
+  const relayGuard = createRelayAttemptGuard({
+    maxRetries: ctx.config.maxRelayRetries,
+    minRetryMs: ctx.config.minRelayRetryMs,
+    onStateChange: () => {
+      if (currentStatus.state !== "gated") {
+        emitStatus();
+      }
+    },
+  });
+
+  const initRelays = resolveRelays(ctx.config, localSettings, fallbackPool);
   const initTurn = summarizeConfiguredTurn(ctx.config, localSettings);
 
   let currentStatus: TransportStatus = {
@@ -159,6 +174,7 @@ function createTransportService(
     peerIds: [],
     relays: initRelays.relays,
     openRelayCount: 0,
+    trippedRelayCount: 0,
     relaySource: initRelays.source,
     relayOnly: resolveRelayOnly(ctx.config, localSettings),
     hasTurn: initTurn.hasConfiguredTurn,
@@ -174,6 +190,8 @@ function createTransportService(
       peerIds: Array.from(peerIds),
       openRelayCount:
         nextState === "gated" ? 0 : countOpenSockets(currentStatus.relays),
+      trippedRelayCount:
+        nextState === "gated" ? 0 : relayGuard.getTrippedRelays().length,
     };
     for (const cb of statusListeners) {
       try {
@@ -186,7 +204,7 @@ function createTransportService(
     const { relays, source: relaySource } = resolveRelays(
       ctx.config,
       localSettings,
-      defaultRelayUrls
+      fallbackPool
     );
     const relayOnly = resolveRelayOnly(ctx.config, localSettings);
     const turnMeta = summarizeConfiguredTurn(ctx.config, localSettings);
@@ -246,7 +264,7 @@ function createTransportService(
     const { relays, source: relaySource } = resolveRelays(
       ctx.config,
       localSettings,
-      defaultRelayUrls
+      fallbackPool
     );
     const relayOnly = resolveRelayOnly(ctx.config, localSettings);
 
@@ -335,6 +353,18 @@ function createTransportService(
     }
 
     try {
+      if (!wsGuardInstalled && typeof globalThis.WebSocket === "function") {
+        globalThis.WebSocket = relayGuard.wrapWebSocket(
+          globalThis.WebSocket as unknown as WebSocketConstructorLike
+        ) as unknown as typeof WebSocket;
+        wsGuardInstalled = true;
+      }
+      relayGuard.resetAll();
+      relayGuard.setTrackedRelays(relays, {
+        maxRetries: ctx.config.maxRelayRetries,
+        minRetryMs: ctx.config.minRelayRetryMs,
+      });
+
       const joinOpts = buildJoinRoomOptions({
         relays,
         turnServers: mergedTurn,
@@ -1151,8 +1181,11 @@ function ConnectivityHeaderAndGate({
               P2P Connectivity &amp; Privacy
             </strong>
             <span style={{ color: "var(--muted)", fontSize: "0.72rem" }}>
-              {status.openRelayCount}/{status.relays.length} relays ·{" "}
-              {status.turnSourceSummary}
+              {status.openRelayCount}/{status.relays.length} relays
+              {status.trippedRelayCount
+                ? ` (${status.trippedRelayCount} paused)`
+                : ""}{" "}
+              · {status.turnSourceSummary}
             </span>
           </div>
 

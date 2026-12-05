@@ -2,7 +2,7 @@
   "id": "official/trystero",
   "version": 1,
   "label": "Trystero P2P Transport",
-  "description": "Serverless WebRTC mesh over Nostr signaling with deterministic room IDs, relay overrides, and dual BYO TURN + IP-privacy relay mode.",
+  "description": "Serverless WebRTC mesh over Nostr signaling with deterministic room IDs, relay rate-limiting/max-retries, and dual BYO TURN + IP-privacy relay mode.",
   "configSchema": {
     "type": "object",
     "properties": {
@@ -11,7 +11,23 @@
         "items": { "type": "string" },
         "default": [],
         "title": "Nostr Signaling Relays",
-        "description": "Optional owner-pinned wss:// Nostr relay URLs (leave empty to use Trystero defaults; users can still override locally)."
+        "description": "Optional owner-pinned wss:// Nostr relay URLs (leave empty to use the curated 3-relay default; users can still override locally)."
+      },
+      "maxRelays": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 10,
+        "default": 3,
+        "title": "Max Default Relays",
+        "description": "Number of default Nostr signaling relays dialed concurrently when no custom relays are specified."
+      },
+      "maxRelayRetries": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 10,
+        "default": 3,
+        "title": "Max Relay Retry Attempts",
+        "description": "Maximum consecutive failed connection attempts per relay before pausing retries until manual reconnect."
       },
       "turnCredentialsUrl": {
         "type": "string",

@@ -10,6 +10,12 @@ export interface TurnServerItem {
 export interface TrysteroConfig {
   /** Owner-configured Nostr signaling relay URLs (wss:// or ws://) */
   relays?: string[];
+  /** Maximum number of default Nostr relays to connect to concurrently (default 3) */
+  maxRelays?: number;
+  /** Maximum consecutive failed attempts per relay before pausing retries (default 3) */
+  maxRelayRetries?: number;
+  /** Minimum cooldown in milliseconds between connection attempts to the same relay (default 15000) */
+  minRelayRetryMs?: number;
   /** Optional HTTPS endpoint returning short-lived TURN credentials ({ iceServers } or TurnServerItem) */
   turnCredentialsUrl?: string;
   /** Optional static public TURN servers configured on-chain */
@@ -40,6 +46,7 @@ export interface TransportStatus {
   peerIds: string[];
   relays: string[];
   openRelayCount: number;
+  trippedRelayCount?: number;
   relaySource: RelaySource;
   relayOnly: boolean;
   hasTurn: boolean;

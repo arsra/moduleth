@@ -38,7 +38,10 @@ function readFoundryArtifactBytecode(relPath: string): Hex {
   return (obj.startsWith("0x") ? obj : `0x${obj}`) as Hex;
 }
 
-export async function seedLocal(rpcUrl = "http://127.0.0.1:8545") {
+export async function seedLocal(
+  rpcUrl = "http://127.0.0.1:8545",
+  opts?: { manifestPath?: string }
+) {
   const account = privateKeyToAccount(ANVIL_DEFAULT_PK);
   const transport = http(rpcUrl);
   const publicClient = createPublicClient({ chain: anvil, transport });
@@ -804,7 +807,7 @@ export async function seedLocal(rpcUrl = "http://127.0.0.1:8545") {
     workspaceApp,
   };
   writeFileSync(
-    resolve(rootDir, ".local-deploy.json"),
+    opts?.manifestPath || resolve(rootDir, ".local-deploy.json"),
     JSON.stringify(manifest, null, 2)
   );
   return manifest;

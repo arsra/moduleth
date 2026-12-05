@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { spawn } from "node:child_process";
 import { request as httpRequest } from "node:http";
-import { readFileSync } from "node:fs";
+import { readFileSync, rmSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -140,7 +140,10 @@ try {
   }
   assert(ready, `Anvil did not bind ${rpcUrl}`);
 
-  const deployed = await seedLocal(rpcUrl);
+  const verifyManifestPath = `/tmp/moduleth-verify-${process.pid}.json`;
+  const deployed = await seedLocal(rpcUrl, {
+    manifestPath: verifyManifestPath,
+  });
   assert.equal(
     deployed.fileStore.toLowerCase(),
     CANONICAL_FILESTORE_ADDRESS.toLowerCase()
@@ -159,7 +162,7 @@ try {
 
   const server = createGatewayServer({
     rpcOverrides: { 31337: rpcUrl },
-    deployManifestPath: resolve(rootDir, ".local-deploy.json"),
+    deployManifestPath: verifyManifestPath,
   });
 
   await new Promise<void>((res) => server.listen(0, "127.0.0.1", res));
@@ -888,6 +891,7 @@ try {
     );
   } finally {
     server.close();
+    rmSync(verifyManifestPath, { force: true });
   }
 } finally {
   anvilProc.kill("SIGTERM");

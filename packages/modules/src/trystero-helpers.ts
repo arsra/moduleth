@@ -7,12 +7,46 @@ import type {
 } from "./types.ts";
 
 export const MODULETH_TRYSTERO_APP_ID = "moduleth-v1";
+export const DEFAULT_MAX_RELAYS = 3;
+export const DEFAULT_MAX_RELAY_RETRIES = 3;
+export const DEFAULT_MIN_RELAY_RETRY_MS = 15_000;
+export const STABLE_RELAY_OPEN_MS = 5_000;
+
+/**
+ * Small curated subset of reliable public Nostr relays (all present in Trystero's catalog)
+ * so default rooms open 3 deterministic sockets instead of dialing 30 relays at once.
+ */
+export const CURATED_DEFAULT_RELAYS: readonly string[] = [
+  "wss://relay.primal.net",
+  "wss://relay.snort.social",
+  "wss://nostr-pub.wellorder.net",
+  "wss://relay.nostr.net",
+  "wss://no.str.cr",
+];
 
 export function computeDeterministicRoomId(
   chainId: number,
   appAddress: string
 ): string {
   return `moduleth:${chainId}:${appAddress.toLowerCase()}`;
+}
+
+export function resolveMaxRelays(raw: unknown): number {
+  const n = typeof raw === "number" ? Math.floor(raw) : Number(raw);
+  if (!Number.isFinite(n)) return DEFAULT_MAX_RELAYS;
+  return Math.min(10, Math.max(1, n));
+}
+
+export function resolveMaxRelayRetries(raw: unknown): number {
+  const n = typeof raw === "number" ? Math.floor(raw) : Number(raw);
+  if (!Number.isFinite(n)) return DEFAULT_MAX_RELAY_RETRIES;
+  return Math.min(10, Math.max(1, n));
+}
+
+export function resolveMinRelayRetryMs(raw: unknown): number {
+  const n = typeof raw === "number" ? Math.floor(raw) : Number(raw);
+  if (!Number.isFinite(n)) return DEFAULT_MIN_RELAY_RETRY_MS;
+  return Math.min(120_000, Math.max(1_000, n));
 }
 
 export function normalizeRelayUrls(input: unknown): string[] {
@@ -40,7 +74,7 @@ export function parseRelayText(text: string): string[] {
 export function resolveRelays(
   config: TrysteroConfig,
   local: TrysteroLocalSettings,
-  fallbackDefaults: readonly string[]
+  fallbackDefaults: readonly string[] = CURATED_DEFAULT_RELAYS
 ): { relays: string[]; source: RelaySource } {
   const localRelays = normalizeRelayUrls(local.customRelays);
   if (localRelays.length > 0) {
@@ -50,7 +84,250 @@ export function resolveRelays(
   if (ownerRelays.length > 0) {
     return { relays: ownerRelays, source: "on-chain" };
   }
-  return { relays: [...fallbackDefaults], source: "default" };
+  const maxDefault = resolveMaxRelays(config.maxRelays);
+  const normalizedDefaults = normalizeRelayUrls([...fallbackDefaults]);
+  return {
+    relays: normalizedDefaults.slice(0, maxDefault),
+    source: "default",
+  };
+}
+
+export interface MinimalWebSocketLike {
+  url: string;
+  readyState: number;
+  onopen: ((ev?: unknown) => void) | null;
+  onclose: ((ev?: unknown) => void) | null;
+  onmessage: ((ev: { data: unknown }) => void) | null;
+  onerror?: ((ev?: unknown) => void) | null;
+  send(data: string): void;
+  close(code?: number, reason?: string): void;
+}
+
+export type WebSocketConstructorLike = new (
+  url: string,
+  protocols?: string | string[]
+) => MinimalWebSocketLike;
+
+interface RelayAttemptEntry {
+  consecutiveFailures: number;
+  lastDialAt: number;
+  tripped: boolean;
+}
+
+export interface RelayAttemptGuard {
+  setTrackedRelays(urls: string[], opts?: { maxRetries?: number; minRetryMs?: number }): void;
+  resetAll(): void;
+  getTrippedRelays(): string[];
+  getAttemptCount(url: string): number;
+  wrapWebSocket(NativeWS: WebSocketConstructorLike): WebSocketConstructorLike;
+}
+
+/**
+ * Rate-limits and caps consecutive failed WebSocket handshakes per Nostr relay URL
+ * so dead relays or `visibilitychange` tab switches never hammer public relays.
+ */
+export function createRelayAttemptGuard(opts?: {
+  maxRetries?: number;
+  minRetryMs?: number;
+  stableOpenMs?: number;
+  now?: () => number;
+  onStateChange?: () => void;
+}): RelayAttemptGuard {
+  let maxRetries = resolveMaxRelayRetries(opts?.maxRetries);
+  let minRetryMs = resolveMinRelayRetryMs(opts?.minRetryMs);
+  const stableOpenMs = opts?.stableOpenMs ?? STABLE_RELAY_OPEN_MS;
+  const nowFn = opts?.now ?? (() => Date.now());
+
+  const tracked = new Set<string>();
+  const states = new Map<string, RelayAttemptEntry>();
+
+  function cleanKey(url: string): string {
+    return url.trim().replace(/\/+$/, "");
+  }
+
+  function getEntry(key: string): RelayAttemptEntry {
+    let e = states.get(key);
+    if (!e) {
+      e = { consecutiveFailures: 0, lastDialAt: 0, tripped: false };
+      states.set(key, e);
+    }
+    return e;
+  }
+
+  return {
+    setTrackedRelays(urls, nextOpts) {
+      tracked.clear();
+      for (const u of urls) {
+        tracked.add(cleanKey(u));
+      }
+      if (nextOpts?.maxRetries !== undefined) {
+        maxRetries = resolveMaxRelayRetries(nextOpts.maxRetries);
+      }
+      if (nextOpts?.minRetryMs !== undefined) {
+        minRetryMs = resolveMinRelayRetryMs(nextOpts.minRetryMs);
+      }
+    },
+    resetAll() {
+      states.clear();
+      opts?.onStateChange?.();
+    },
+    getTrippedRelays() {
+      const out: string[] = [];
+      for (const [url, st] of states.entries()) {
+        if (tracked.has(url) && st.tripped) out.push(url);
+      }
+      return out;
+    },
+    getAttemptCount(url: string) {
+      return states.get(cleanKey(url))?.consecutiveFailures ?? 0;
+    },
+    wrapWebSocket(NativeWS: WebSocketConstructorLike): WebSocketConstructorLike {
+      const GuardedWS = function (
+        this: unknown,
+        url: string,
+        protocols?: string | string[]
+      ): MinimalWebSocketLike {
+        const key = cleanKey(String(url));
+        if (protocols !== undefined || !tracked.has(key)) {
+          return new NativeWS(url, protocols);
+        }
+
+        const entry = getEntry(key);
+        if (entry.consecutiveFailures >= maxRetries) {
+          if (!entry.tripped) {
+            entry.tripped = true;
+            opts?.onStateChange?.();
+          }
+          // Return an inert parked socket so Trystero stops scheduling retry timers with 0 network traffic
+          return {
+            url,
+            readyState: 3, // CLOSED
+            onopen: null,
+            onclose: null,
+            onmessage: null,
+            onerror: null,
+            send() {},
+            close() {},
+          };
+        }
+
+        let inner: MinimalWebSocketLike | null = null;
+        let delayTimer: ReturnType<typeof setTimeout> | null = null;
+        let closedByCaller = false;
+        let openedAt = 0;
+
+        const wrapper: MinimalWebSocketLike = {
+          url,
+          readyState: 0, // CONNECTING
+          onopen: null,
+          onclose: null,
+          onmessage: null,
+          onerror: null,
+          send(data: string) {
+            if (inner && inner.readyState === 1) {
+              inner.send(data);
+            }
+          },
+          close(code?: number, reason?: string) {
+            closedByCaller = true;
+            wrapper.readyState = 3;
+            if (delayTimer !== null) {
+              clearTimeout(delayTimer);
+              delayTimer = null;
+            }
+            if (inner) {
+              const ref = inner;
+              inner = null;
+              ref.onopen = null;
+              ref.onclose = null;
+              ref.onmessage = null;
+              ref.close(code, reason);
+            }
+          },
+        };
+
+        const dialNow = () => {
+          delayTimer = null;
+          if (closedByCaller) return;
+          if (entry.consecutiveFailures >= maxRetries) {
+            entry.tripped = true;
+            wrapper.readyState = 3;
+            opts?.onStateChange?.();
+            return;
+          }
+
+          entry.lastDialAt = nowFn();
+          let sock: MinimalWebSocketLike;
+          try {
+            sock = new NativeWS(url);
+          } catch {
+            entry.consecutiveFailures++;
+            if (entry.consecutiveFailures >= maxRetries) {
+              entry.tripped = true;
+              opts?.onStateChange?.();
+            }
+            wrapper.readyState = 3;
+            queueMicrotask(() => wrapper.onclose?.());
+            return;
+          }
+
+          inner = sock;
+          wrapper.url = sock.url || url;
+          sock.onopen = (ev) => {
+            if (closedByCaller) return;
+            openedAt = nowFn();
+            wrapper.readyState = 1;
+            wrapper.onopen?.(ev);
+          };
+          sock.onmessage = (ev) => {
+            if (!closedByCaller) {
+              wrapper.onmessage?.(ev);
+            }
+          };
+          sock.onerror = (ev) => {
+            if (!closedByCaller) {
+              wrapper.onerror?.(ev);
+            }
+          };
+          sock.onclose = (ev) => {
+            wrapper.readyState = 3;
+            if (!closedByCaller) {
+              const stayedOpenLongEnough =
+                openedAt > 0 && nowFn() - openedAt >= stableOpenMs;
+              if (stayedOpenLongEnough) {
+                entry.consecutiveFailures = 0;
+                entry.tripped = false;
+              } else {
+                entry.consecutiveFailures++;
+                if (entry.consecutiveFailures >= maxRetries) {
+                  entry.tripped = true;
+                  opts?.onStateChange?.();
+                }
+              }
+              wrapper.onclose?.(ev);
+            }
+          };
+        };
+
+        const elapsed = entry.lastDialAt > 0 ? nowFn() - entry.lastDialAt : minRetryMs;
+        if (elapsed < minRetryMs) {
+          delayTimer = setTimeout(dialNow, minRetryMs - elapsed);
+        } else {
+          dialNow();
+        }
+
+        return wrapper;
+      } as unknown as WebSocketConstructorLike;
+
+      Object.assign(GuardedWS, {
+        CONNECTING: 0,
+        OPEN: 1,
+        CLOSING: 2,
+        CLOSED: 3,
+      });
+      return GuardedWS;
+    },
+  };
 }
 
 function isValidIceUrl(u: string): boolean {
