@@ -35,6 +35,43 @@ contract RevertingUninstallExtension is IModuleExtension {
     }
 }
 
+contract TrackingExtension is IModuleExtension {
+    struct State {
+        bool installed;
+        uint256 installCount;
+        uint256 configureCount;
+        uint256 uninstallCount;
+        bytes lastInstallData;
+        bytes lastConfigureData;
+    }
+
+    mapping(address app => State) internal _states;
+
+    function onInstall(bytes calldata initData) external override {
+        State storage s = _states[msg.sender];
+        s.installed = true;
+        s.installCount++;
+        s.lastInstallData = initData;
+    }
+
+    function onConfigure(bytes calldata configData) external override {
+        State storage s = _states[msg.sender];
+        require(s.installed, "not installed");
+        s.configureCount++;
+        s.lastConfigureData = configData;
+    }
+
+    function onUninstall() external override {
+        State storage s = _states[msg.sender];
+        s.installed = false;
+        s.uninstallCount++;
+    }
+
+    function getState(address app) external view returns (State memory) {
+        return _states[app];
+    }
+}
+
 contract NonSstore2Contract {
     function ping() external pure returns (uint256) {
         return 1;
@@ -595,6 +632,184 @@ contract ModulethTest is Test {
         assertEq(zkApp.owner(), address(0));
     }
 
+    function testModuleUpgradeExtensionLifecycleTransitions() public {
+        TrackingExtension extA = new TrackingExtension();
+        TrackingExtension extB = new TrackingExtension();
+        TrackingExtension extC = new TrackingExtension();
+        RevertingUninstallExtension badExt = new RevertingUninstallExtension();
+        address[] memory ptrs = _writeChunks("export default {};");
+
+        // Publish 6 versions of alice/extmod:
+        // v1: extA, v2: extB, v3: extB (same ext), v4: address(0), v5: extC, v6: badExt
+        vm.startPrank(alice);
+        (bytes32 extModId, uint32 ver) = registry.publishModule(
+            _extModInput("extmod", address(extA), ptrs)
+        );
+        assertEq(ver, 1);
+        (, ver) = registry.publishModule(_extModInput("extmod", address(extB), ptrs));
+        assertEq(ver, 2);
+        (, ver) = registry.publishModule(_extModInput("extmod", address(extB), ptrs));
+        assertEq(ver, 3);
+        (, ver) = registry.publishModule(_extModInput("extmod", address(0), ptrs));
+        assertEq(ver, 4);
+        (, ver) = registry.publishModule(_extModInput("extmod", address(extC), ptrs));
+        assertEq(ver, 5);
+        (, ver) = registry.publishModule(_extModInput("extmod", address(badExt), ptrs));
+        assertEq(ver, 6);
+        vm.stopPrank();
+
+        // Create app with core + extmod v1 (extA)
+        ModuleRef[] memory mods = new ModuleRef[](2);
+        mods[0] = ModuleRef(coreId, 1);
+        mods[1] = ModuleRef(extModId, 1);
+
+        ModuleConfigInput[] memory cfgs = new ModuleConfigInput[](1);
+        cfgs[0] = ModuleConfigInput(extModId, "{}", hex"aa");
+
+        vm.prank(alice);
+        address appAddr = factory.createCustomApp(
+            "Ext Upgrade App",
+            mods,
+            cfgs,
+            bytes32(uint256(501)),
+            false
+        );
+        ModulethApp app = ModulethApp(appAddr);
+
+        TrackingExtension.State memory st = extA.getState(appAddr);
+        assertTrue(st.installed);
+        assertEq(st.installCount, 1);
+        assertEq(st.lastInstallData, hex"aa");
+
+        // 1. Upgrade in place: v1 (extA) -> v2 (extB) with non-empty init data
+        mods[1] = ModuleRef(extModId, 2);
+        cfgs[0] = ModuleConfigInput(extModId, "{\"v\":2}", hex"bb");
+        vm.prank(alice);
+        app.setModules(mods, cfgs);
+
+        st = extA.getState(appAddr);
+        assertFalse(st.installed);
+        assertEq(st.uninstallCount, 1);
+
+        st = extB.getState(appAddr);
+        assertTrue(st.installed);
+        assertEq(st.installCount, 1);
+        assertEq(st.configureCount, 0);
+        assertEq(st.lastInstallData, hex"bb");
+
+        // 2. Upgrade in place: v2 (extB) -> v3 (same extB) with config data -> only onConfigure
+        mods[1] = ModuleRef(extModId, 3);
+        cfgs[0] = ModuleConfigInput(extModId, "{\"v\":3}", hex"b3");
+        vm.prank(alice);
+        app.setModules(mods, cfgs);
+
+        st = extB.getState(appAddr);
+        assertTrue(st.installed);
+        assertEq(st.installCount, 1);
+        assertEq(st.uninstallCount, 0);
+        assertEq(st.configureCount, 1);
+        assertEq(st.lastConfigureData, hex"b3");
+
+        // 3. Upgrade in place: v3 (extB) -> v4 (address(0), stateless) -> extB uninstalled
+        mods[1] = ModuleRef(extModId, 4);
+        vm.prank(alice);
+        app.setModules(mods, new ModuleConfigInput[](0));
+
+        st = extB.getState(appAddr);
+        assertFalse(st.installed);
+        assertEq(st.uninstallCount, 1);
+
+        // 4. Upgrade in place: v4 (address(0)) -> v5 (extC) with empty extData -> extC installed
+        mods[1] = ModuleRef(extModId, 5);
+        vm.prank(alice);
+        app.setModules(mods, new ModuleConfigInput[](0));
+
+        st = extC.getState(appAddr);
+        assertTrue(st.installed);
+        assertEq(st.installCount, 1);
+        assertEq(st.configureCount, 0);
+        assertEq(st.lastInstallData, hex"");
+
+        // 5. Upgrade in place: v5 (extC) -> v6 (badExt), then v6 (badExt) -> v1 (extA)
+        //    Reverting onUninstall on badExt must not block upgrading to extA
+        mods[1] = ModuleRef(extModId, 6);
+        vm.prank(alice);
+        app.setModules(mods, new ModuleConfigInput[](0));
+        assertFalse(extC.getState(appAddr).installed);
+        assertTrue(badExt.installed());
+
+        mods[1] = ModuleRef(extModId, 1);
+        cfgs[0] = ModuleConfigInput(extModId, "{}", hex"a2");
+        vm.prank(alice);
+        app.setModules(mods, cfgs);
+        st = extA.getState(appAddr);
+        assertTrue(st.installed);
+        assertEq(st.installCount, 2);
+        assertEq(st.lastInstallData, hex"a2");
+    }
+
+    function testSharedExtensionDeduplicationAcrossModules() public {
+        TrackingExtension sharedExt = new TrackingExtension();
+        address[] memory ptrs = _writeChunks("export default {};");
+
+        vm.startPrank(alice);
+        (bytes32 modOne, ) = registry.publishModule(_extModInput("shared1", address(sharedExt), ptrs));
+        (bytes32 modTwo, ) = registry.publishModule(_extModInput("shared2", address(sharedExt), ptrs));
+        vm.stopPrank();
+
+        // Initialize with two modules sharing the same extension -> onInstall once, onConfigure once
+        ModuleRef[] memory bothMods = new ModuleRef[](3);
+        bothMods[0] = ModuleRef(coreId, 1);
+        bothMods[1] = ModuleRef(modOne, 1);
+        bothMods[2] = ModuleRef(modTwo, 1);
+
+        ModuleConfigInput[] memory initCfgs = new ModuleConfigInput[](2);
+        initCfgs[0] = ModuleConfigInput(modOne, "{}", hex"11");
+        initCfgs[1] = ModuleConfigInput(modTwo, "{}", hex"22");
+
+        vm.prank(alice);
+        address appAddr = factory.createCustomApp(
+            "Shared Ext App",
+            bothMods,
+            initCfgs,
+            bytes32(uint256(502)),
+            false
+        );
+        ModulethApp app = ModulethApp(appAddr);
+
+        TrackingExtension.State memory st = sharedExt.getState(appAddr);
+        assertTrue(st.installed);
+        assertEq(st.installCount, 1);
+        assertEq(st.configureCount, 1);
+        assertEq(st.lastInstallData, hex"11");
+        assertEq(st.lastConfigureData, hex"22");
+
+        // Remove modOne while keeping modTwo -> sharedExt stays installed
+        ModuleRef[] memory oneMod = new ModuleRef[](2);
+        oneMod[0] = ModuleRef(coreId, 1);
+        oneMod[1] = ModuleRef(modTwo, 1);
+        vm.prank(alice);
+        app.setModules(oneMod, new ModuleConfigInput[](0));
+
+        st = sharedExt.getState(appAddr);
+        assertTrue(st.installed);
+        assertEq(st.uninstallCount, 0);
+
+        // Re-add modOne, then remove both in a single call -> onUninstall fires once
+        vm.prank(alice);
+        app.setModules(bothMods, new ModuleConfigInput[](0));
+        assertEq(sharedExt.getState(appAddr).installCount, 1);
+
+        ModuleRef[] memory coreOnly = new ModuleRef[](1);
+        coreOnly[0] = ModuleRef(coreId, 1);
+        vm.prank(alice);
+        app.setModules(coreOnly, new ModuleConfigInput[](0));
+
+        st = sharedExt.getState(appAddr);
+        assertFalse(st.installed);
+        assertEq(st.uninstallCount, 1);
+    }
+
     /*//////////////////////////////////////////////////////////////
                              TEST FIXTURES
     //////////////////////////////////////////////////////////////*/
@@ -804,6 +1019,34 @@ contract ModulethTest is Test {
                 provides: new bytes32[](0),
                 requires: new bytes32[](0),
                 extension: address(0),
+                assets: assets,
+                imports: imports
+            });
+    }
+
+    function _extModInput(
+        string memory slug,
+        address ext,
+        address[] memory ptrs
+    ) internal pure returns (ModuleInput memory) {
+        string memory path = string.concat("modules/alice/", slug, ".js");
+        string memory spec = string.concat("@alice/", slug);
+        AssetRef[] memory assets = new AssetRef[](1);
+        assets[0] = AssetRef(path, ptrs, "application/javascript", false);
+        ImportEntry[] memory imports = new ImportEntry[](1);
+        imports[0] = ImportEntry(spec, path);
+
+        return
+            ModuleInput({
+                namespace: "alice",
+                slug: slug,
+                kind: ModuleKind.Tab,
+                label: slug,
+                entrySpecifier: spec,
+                manifestPointers: new address[](0),
+                provides: new bytes32[](0),
+                requires: new bytes32[](0),
+                extension: ext,
                 assets: assets,
                 imports: imports
             });

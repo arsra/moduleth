@@ -84,10 +84,17 @@ contract ModulethApp is IERC5219, IERC8244 {
 
         for (uint256 i = 0; i < initialModules.length; i++) {
             _activeModules.push(initialModules[i]);
+        }
+
+        for (uint256 i = 0; i < records.length; i++) {
             address ext = records[i].extension;
             if (ext != address(0)) {
                 bytes memory extData = _findExtensionData(records[i].moduleId, initialConfigs);
-                IModuleExtension(ext).onInstall(extData);
+                if (!_containsExtensionBefore(records, i, ext)) {
+                    IModuleExtension(ext).onInstall(extData);
+                } else if (extData.length > 0) {
+                    IModuleExtension(ext).onConfigure(extData);
+                }
             }
         }
 
@@ -111,20 +118,23 @@ contract ModulethApp is IERC5219, IERC8244 {
         ModuleRecord[] memory nextRecords = reg.validateComposition(nextModules);
 
         ModuleRef[] memory prevModules = _activeModules;
+        address[] memory prevExtensions = new address[](prevModules.length);
+        for (uint256 i = 0; i < prevModules.length; i++) {
+            prevExtensions[i] = reg
+                .getModuleVersion(prevModules[i].moduleId, prevModules[i].version)
+                .extension;
+        }
 
         // Uninstall removed stateful module extensions (best-effort call so broken extensions cannot brick removal)
-        for (uint256 i = 0; i < prevModules.length; i++) {
-            if (!_containsModule(nextModules, prevModules[i].moduleId)) {
-                ModuleRecord memory oldRec = reg.getModuleVersion(
-                    prevModules[i].moduleId,
-                    prevModules[i].version
-                );
-                if (oldRec.extension != address(0)) {
-                    (bool ok, ) = oldRec.extension.call(
-                        abi.encodeCall(IModuleExtension.onUninstall, ())
-                    );
-                    ok;
-                }
+        for (uint256 i = 0; i < prevExtensions.length; i++) {
+            address oldExt = prevExtensions[i];
+            if (
+                oldExt != address(0) &&
+                !_containsAddressBefore(prevExtensions, i, oldExt) &&
+                !_containsExtensionBefore(nextRecords, nextRecords.length, oldExt)
+            ) {
+                (bool ok, ) = oldExt.call(abi.encodeCall(IModuleExtension.onUninstall, ()));
+                ok;
             }
         }
 
@@ -136,10 +146,17 @@ contract ModulethApp is IERC5219, IERC8244 {
         delete _activeModules;
         for (uint256 i = 0; i < nextModules.length; i++) {
             _activeModules.push(nextModules[i]);
+        }
+
+        for (uint256 i = 0; i < nextRecords.length; i++) {
             address ext = nextRecords[i].extension;
             if (ext != address(0)) {
                 bytes memory extData = _findExtensionData(nextRecords[i].moduleId, configs);
-                bool wasInstalled = _containsModuleMem(prevModules, nextRecords[i].moduleId);
+                bool wasInstalled = _containsAddressBefore(
+                    prevExtensions,
+                    prevExtensions.length,
+                    ext
+                ) || _containsExtensionBefore(nextRecords, i, ext);
                 if (!wasInstalled) {
                     IModuleExtension(ext).onInstall(extData);
                 } else if (extData.length > 0) {
@@ -368,12 +385,24 @@ contract ModulethApp is IERC5219, IERC8244 {
         return (false, 0);
     }
 
-    function _containsModule(
-        ModuleRef[] calldata list,
-        bytes32 moduleId
+    function _containsAddressBefore(
+        address[] memory list,
+        uint256 endExclusive,
+        address target
     ) internal pure returns (bool) {
-        for (uint256 i = 0; i < list.length; i++) {
-            if (list[i].moduleId == moduleId) return true;
+        for (uint256 i = 0; i < endExclusive; i++) {
+            if (list[i] == target) return true;
+        }
+        return false;
+    }
+
+    function _containsExtensionBefore(
+        ModuleRecord[] memory records,
+        uint256 endExclusive,
+        address target
+    ) internal pure returns (bool) {
+        for (uint256 i = 0; i < endExclusive; i++) {
+            if (records[i].extension == target) return true;
         }
         return false;
     }
