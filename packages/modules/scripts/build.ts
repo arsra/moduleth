@@ -1,4 +1,5 @@
 import { build } from "esbuild";
+import { createHash } from "node:crypto";
 import { copyFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { gzipSync } from "node:zlib";
@@ -55,9 +56,19 @@ await build({
 });
 writeGzipAndLog("automerge-vendor.js", automergeJsOut);
 
+const EXPECTED_AUTOMERGE_WASM_SHA256 =
+  "3b6d9ad63e3f7adf2dd7d733fb206c7304c3e4b3428313e2ea631b4b104990da";
 const automergeWasmSrc = require.resolve("@automerge/automerge/automerge.wasm");
 const automergeWasmOut = resolve(distDir, "automerge.wasm");
 copyFileSync(automergeWasmSrc, automergeWasmOut);
+const actualWasmSha256 = createHash("sha256")
+  .update(readFileSync(automergeWasmOut))
+  .digest("hex");
+if (actualWasmSha256 !== EXPECTED_AUTOMERGE_WASM_SHA256) {
+  throw new Error(
+    `automerge.wasm SHA-256 changed (${actualWasmSha256}); update AUTOMERGE_WASM_VERSION and AUTOMERGE_WASM_SHA256 in src/automerge.ts!`
+  );
+}
 writeGzipAndLog("automerge.wasm", automergeWasmOut);
 
 // 2. Build official feature & service modules (externalizing Preact, Kernel, Trystero, and Automerge vendor chunks)

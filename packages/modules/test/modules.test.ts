@@ -55,13 +55,18 @@ import {
 } from "../src/admin-abi.ts";
 import { ensureWalletChain } from "../src/chain-switch.ts";
 import {
+  AUTOMERGE_WASM_CDN_URLS,
   AUTOMERGE_WASM_GATEWAY_URL,
   AUTOMERGE_WASM_ROUTE,
+  AUTOMERGE_WASM_SHA256,
+  computeSha256Hex,
   createCrdtService,
   createMemoryCrdtPersistence,
   decodeCrdtFrame,
   encodeCrdtHelloFrame,
   encodeCrdtSyncFrame,
+  fetchVerifiedAutomergeWasmBytes,
+  resolveAutomergeWasmCandidates,
   resolveAutomergeWasmUrl,
 } from "../src/automerge.ts";
 import {
@@ -964,7 +969,7 @@ assert.equal(decodedVer.requires.length, 1);
      4. AUTOMERGE WASM CRDT SYNC & COLLABORATIVE WHITEBOARD
 //////////////////////////////////////////////////////////////*/
 
-// Dual WASM URL resolution: gateway relative path vs ERC-8244 standalone blob map
+// Dual WASM URL resolution: gateway relative path vs ERC-8244 standalone blob map vs CDN-WASM mode
 assert.equal(resolveAutomergeWasmUrl({}), AUTOMERGE_WASM_GATEWAY_URL);
 assert.equal(
   resolveAutomergeWasmUrl({
@@ -973,6 +978,14 @@ assert.equal(
     },
   }),
   "blob:null/erc8244-automerge-wasm"
+);
+assert.deepEqual(
+  resolveAutomergeWasmCandidates({
+    __MODULETH_BLOB_ASSETS__: {
+      "vendor/automerge@2.js": "blob:null/automerge-js-only",
+    },
+  }),
+  [...AUTOMERGE_WASM_CDN_URLS]
 );
 
 // Binary CRDT frame wire encoding/decoding (Uint8Array + ArrayBuffer)
@@ -989,10 +1002,52 @@ assert.deepEqual(
 const decodedHello = decodeCrdtFrame(encodeCrdtHelloFrame("whiteboard"));
 assert.deepEqual(decodedHello, { type: "hello", docId: "whiteboard" });
 
-// Real Automerge WASM initialization + multi-peer whiteboard CRDT sync
+// Real Automerge WASM initialization + SHA-256 CDN verification + multi-peer whiteboard CRDT sync
 const wasmBytes = new Uint8Array(
   readFileSync(resolve(__dirname, "../dist/automerge.wasm"))
 );
+assert.equal(await computeSha256Hex(wasmBytes), AUTOMERGE_WASM_SHA256);
+
+// Verify gateway 404 -> tampered CDN rejection -> valid CDN failover
+{
+  const triedUrls: string[] = [];
+  const tamperedWasm = new Uint8Array(wasmBytes);
+  tamperedWasm[tamperedWasm.length - 1] ^= 0xff;
+
+  const verified = await fetchVerifiedAutomergeWasmBytes({
+    win: {},
+    cdnUrls: ["https://cdn-bad.example/automerge.wasm", "https://cdn-good.example/automerge.wasm"],
+    fetchImpl: (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      triedUrls.push(url);
+      if (url === AUTOMERGE_WASM_GATEWAY_URL) {
+        return new Response("Not Found", { status: 404 });
+      }
+      if (url.includes("cdn-bad")) {
+        return new Response(tamperedWasm, { status: 200 });
+      }
+      return new Response(wasmBytes, { status: 200 });
+    }) as typeof fetch,
+  });
+  assert.deepEqual(triedUrls, [
+    AUTOMERGE_WASM_GATEWAY_URL,
+    "https://cdn-bad.example/automerge.wasm",
+    "https://cdn-good.example/automerge.wasm",
+  ]);
+  assert.equal(verified.url, "https://cdn-good.example/automerge.wasm");
+  assert.equal(verified.bytes.byteLength, wasmBytes.byteLength);
+
+  await assert.rejects(
+    () =>
+      fetchVerifiedAutomergeWasmBytes({
+        win: { __MODULETH_BLOB_ASSETS__: {} },
+        cdnUrls: ["https://cdn-bad.example/automerge.wasm"],
+        fetchImpl: (async () =>
+          new Response(tamperedWasm, { status: 200 })) as typeof fetch,
+      }),
+    /SHA-256 mismatch/
+  );
+}
 const crdtMesh = createInMemoryMesh("moduleth:31337:whiteboard-crdt");
 const crdtPeerA = crdtMesh.connectPeer("wb-alice", { startOnline: false });
 const crdtPeerB = crdtMesh.connectPeer("wb-bob", { startOnline: false });

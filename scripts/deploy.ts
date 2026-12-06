@@ -90,6 +90,7 @@ export interface DeployManifest {
   rpcUrl?: string;
   owner: Address;
   chunkDeployer: Address;
+  wasmMode?: "onchain" | "cdn" | "skipped";
   registry: Address;
   boardExtension: Address;
   renderer: Address;
@@ -105,6 +106,7 @@ export interface DeploySuiteOptions {
   rpcUrl?: string;
   privateKey?: Hex;
   manifestPath?: string;
+  onchainWasm?: boolean;
   skipAutomerge?: boolean;
   spawnSampleApps?: boolean;
   fresh?: boolean;
@@ -117,6 +119,7 @@ interface AssetSpec {
   key: string;
   diskRelPath: string;
   requiresAutomerge?: boolean;
+  requiresOnchainWasm?: boolean;
 }
 
 const ASSET_SPECS: AssetSpec[] = [
@@ -132,6 +135,7 @@ const ASSET_SPECS: AssetSpec[] = [
     key: "vendor/automerge-wasm",
     diskRelPath: "packages/modules/dist/automerge.wasm.gz",
     requiresAutomerge: true,
+    requiresOnchainWasm: true,
   },
   { key: "official/core", diskRelPath: "packages/core/dist/core.js.gz" },
   { key: "official/admin", diskRelPath: "packages/modules/dist/admin.js.gz" },
@@ -284,9 +288,19 @@ export async function deployModulethSuite(
     throw new Error(`No RPC URL provided for network "${networkKey}".`);
   }
 
-  const activeAssets = ASSET_SPECS.filter(
-    (a) => !(opts.skipAutomerge && a.requiresAutomerge)
-  );
+  const useOnchainWasm =
+    !opts.skipAutomerge && (opts.onchainWasm ?? preset.chain.id === 31337);
+  const wasmMode: "onchain" | "cdn" | "skipped" = opts.skipAutomerge
+    ? "skipped"
+    : useOnchainWasm
+    ? "onchain"
+    : "cdn";
+
+  const activeAssets = ASSET_SPECS.filter((a) => {
+    if (opts.skipAutomerge && a.requiresAutomerge) return false;
+    if (!useOnchainWasm && a.requiresOnchainWasm) return false;
+    return true;
+  });
   assertBuildOutputsExist(activeAssets);
 
   const pk =
@@ -309,8 +323,15 @@ export async function deployModulethSuite(
   }
 
   const balance = await publicClient.getBalance({ address: account.address });
-  log(`[deploy:${networkKey}] Chain ID : ${remoteChainId}`);
-  log(`[deploy:${networkKey}] Deployer : ${account.address} (${formatEther(balance)} ETH)`);
+  log(`[deploy:${networkKey}] Chain ID  : ${remoteChainId}`);
+  log(
+    `[deploy:${networkKey}] WASM Mode : ${
+      wasmMode === "cdn"
+        ? "cdn (SHA-256 pinned, skips 646 KB WASM upload; pass --onchain-wasm for full SSTORE2 WASM)"
+        : wasmMode
+    }`
+  );
+  log(`[deploy:${networkKey}] Deployer  : ${account.address} (${formatEther(balance)} ETH)`);
 
   // 1. Ensure canonical Safe Singleton Factory (0x914d7Fec6aaC8cd542e72Bca78B30650d45643d7)
   const existingDeployerCode = await publicClient.getCode({
@@ -359,6 +380,7 @@ export async function deployModulethSuite(
       chainId: remoteChainId,
       owner: account.address,
       chunkDeployer: SAFE_SINGLETON_FACTORY,
+      wasmMode,
       registry: "0x0000000000000000000000000000000000000000",
       boardExtension: "0x0000000000000000000000000000000000000000",
       renderer: "0x0000000000000000000000000000000000000000",
@@ -390,6 +412,7 @@ export async function deployModulethSuite(
       ...(remoteChainId === 31337 ? { rpcUrl } : {}),
       owner: account.address,
       chunkDeployer: SAFE_SINGLETON_FACTORY,
+      wasmMode,
       deployedAt: new Date().toISOString(),
     };
     writeFileSync(manifestFile, JSON.stringify(out, null, 2) + "\n");
@@ -714,12 +737,16 @@ export async function deployModulethSuite(
           contentType: "application/javascript",
           gzipped: true,
         },
-        {
-          routePath: "vendor/automerge@2.wasm",
-          pointers: ptrs("vendor/automerge-wasm"),
-          contentType: "application/wasm",
-          gzipped: true,
-        },
+        ...(useOnchainWasm
+          ? [
+              {
+                routePath: "vendor/automerge@2.wasm",
+                pointers: ptrs("vendor/automerge-wasm"),
+                contentType: "application/wasm",
+                gzipped: true,
+              },
+            ]
+          : []),
         {
           routePath: "modules/official/automerge@1.js",
           pointers: ptrs("official/automerge"),
@@ -1042,6 +1069,7 @@ export async function deployModulethSuite(
     ...(remoteChainId === 31337 ? { rpcUrl } : {}),
     owner: account.address,
     chunkDeployer: SAFE_SINGLETON_FACTORY,
+    wasmMode,
     registry,
     boardExtension,
     renderer,
@@ -1151,6 +1179,10 @@ function parseCliArgs(argv: string[]): DeploySuiteOptions & { help?: boolean } {
       out.rpcUrl = arg.slice("--rpc-url=".length);
     } else if (arg === "--manifest") {
       out.manifestPath = resolve(process.cwd(), argv[++i]);
+    } else if (arg === "--onchain-wasm") {
+      out.onchainWasm = true;
+    } else if (arg === "--cdn-wasm") {
+      out.onchainWasm = false;
     } else if (arg === "--skip-automerge" || arg === "--lite") {
       out.skipAutomerge = true;
     } else if (arg === "--no-sample-apps") {
@@ -1176,7 +1208,9 @@ Options:
   --network <name>     sepolia (default) | base-sepolia | base | mainnet | anvil
   --rpc-url <url>      Override RPC URL (otherwise reads SEPOLIA_RPC_URL / BASE_SEPOLIA_RPC_URL / RPC_URL)
   --manifest <path>    Output/checkpoint manifest file (default: deployments/<network>.json)
-  --skip-automerge     Skip Automerge WASM + Whiteboard bundles & Collaborative Workspace template
+  --cdn-wasm           Use SHA-256-verified CDN for automerge.wasm (default on Sepolia/Base/Mainnet; saves 27 chunks)
+  --onchain-wasm       Upload 646 KB automerge.wasm.gz across 27 SSTORE2 chunks (default on local Anvil)
+  --skip-automerge     Skip Automerge + Whiteboard bundles & Collaborative Workspace template entirely
   --no-sample-apps     Register templates only without spawning sample app instances
   --fresh              Deploy new contracts instead of resuming from existing manifest (chunks still reuse on-chain bytecode)
   --verify             Verify deployed contracts on Etherscan/Basescan using ETHERSCAN_API_KEY

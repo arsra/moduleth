@@ -914,6 +914,53 @@ try {
       "Community reply from second wallet!"
     );
 
+    // 13. Verify CDN-WASM deployment mode (`onchainWasm: false`) preserves CAP_CRDT CSP & Collaborative Workspace
+    const cdnManifestPath = `/tmp/moduleth-verify-cdn-${process.pid}.json`;
+    try {
+      const cdnDeployed = await deployModulethSuite({
+        network: "anvil",
+        rpcUrl,
+        privateKey: ANVIL_DEFAULT_PK,
+        manifestPath: cdnManifestPath,
+        onchainWasm: false,
+        fresh: true,
+        quiet: true,
+      });
+      assert.equal(cdnDeployed.wasmMode, "cdn");
+      assert(cdnDeployed.workspaceApp, "Expected CDN-WASM workspaceApp");
+
+      const cdnWsRes = await fetch(
+        `${baseUrl}/app/31337/${cdnDeployed.workspaceApp}/`
+      );
+      assert.equal(cdnWsRes.status, 200);
+      const cdnWsCsp = cdnWsRes.headers.get("content-security-policy") || "";
+      assert(
+        cdnWsCsp.includes("'wasm-unsafe-eval'") &&
+          cdnWsCsp.includes("connect-src 'self' wss: https:"),
+        `Expected CAP_CRDT + https connect-src on CDN-WASM workspace, got: ${cdnWsCsp}`
+      );
+
+      // On-chain WASM route returns 404 in CDN-WASM mode (triggering SHA-256 CDN fallback in browser)
+      const cdnWasmRoute = await fetch(
+        `${baseUrl}/app/31337/${cdnDeployed.workspaceApp}/vendor/automerge@2.wasm`
+      );
+      assert.equal(cdnWasmRoute.status, 404);
+
+      const cdnStandaloneHtml = await (
+        await fetch(
+          `${baseUrl}/standalone/31337/${cdnDeployed.workspaceApp}.html`
+        )
+      ).text();
+      assert(
+        cdnStandaloneHtml.includes(
+          "script-src blob: 'wasm-unsafe-eval'; connect-src blob: wss: https:"
+        ),
+        "Expected wasm-unsafe-eval + https: connect-src in standalone CDN-WASM HTML"
+      );
+    } finally {
+      rmSync(cdnManifestPath, { force: true });
+    }
+
     console.log(
       "[verify:spine] End-to-end Milestone 3 (Anvil -> SSTORE2 JS/WASM -> Trystero/Chat/Admin/Automerge/Whiteboard/RPC/Board -> Subdomain/CSP/ERC-8244 + Resumable Deploy) PASSED!"
     );

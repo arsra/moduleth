@@ -14,6 +14,13 @@ import type {
 
 export const AUTOMERGE_WASM_ROUTE = "vendor/automerge@2.wasm";
 export const AUTOMERGE_WASM_GATEWAY_URL = `./${AUTOMERGE_WASM_ROUTE}`;
+export const AUTOMERGE_WASM_VERSION = "2.2.9";
+export const AUTOMERGE_WASM_SHA256 =
+  "3b6d9ad63e3f7adf2dd7d733fb206c7304c3e4b3428313e2ea631b4b104990da";
+export const AUTOMERGE_WASM_CDN_URLS: readonly string[] = [
+  `https://cdn.jsdelivr.net/npm/@automerge/automerge@${AUTOMERGE_WASM_VERSION}/dist/automerge.wasm`,
+  `https://unpkg.com/@automerge/automerge@${AUTOMERGE_WASM_VERSION}/dist/automerge.wasm`,
+];
 
 const GENESIS_ACTOR_ID = "00000000000000000000000000000000";
 const SYNC_CHANNEL_NAME = "am-sync";
@@ -28,21 +35,93 @@ export interface ModulethBlobWindow {
 }
 
 /**
- * Resolves the Automerge WASM URL for both serving modes:
- * - Standalone ERC-8244 `html()` mode: `window.__MODULETH_BLOB_ASSETS__["vendor/automerge@2.wasm"]`
- * - ERC-5219 Gateway mode (subdomain or path): relative `./vendor/automerge@2.wasm`
+ * Resolves the ordered list of Automerge WASM URLs to try:
+ * 1. Standalone ERC-8244 `html()` with on-chain WASM: `blob:` URL first, then pinned CDN mirrors.
+ * 2. Standalone ERC-8244 `html()` in CDN-WASM mode (no WASM in blob map): pinned CDN mirrors directly.
+ * 3. ERC-5219 Gateway mode: relative `./vendor/automerge@2.wasm` first, falling back to pinned CDN mirrors on 404.
  */
-export function resolveAutomergeWasmUrl(win?: ModulethBlobWindow): string {
+export function resolveAutomergeWasmCandidates(
+  win?: ModulethBlobWindow,
+  cdnUrls: readonly string[] = AUTOMERGE_WASM_CDN_URLS
+): string[] {
   const target =
     win ??
     (typeof window !== "undefined"
       ? (window as unknown as ModulethBlobWindow)
       : undefined);
-  const blobUrl = target?.__MODULETH_BLOB_ASSETS__?.[AUTOMERGE_WASM_ROUTE];
-  if (typeof blobUrl === "string" && blobUrl.length > 0) {
-    return blobUrl;
+  const blobMap = target?.__MODULETH_BLOB_ASSETS__;
+  if (blobMap && typeof blobMap === "object") {
+    const blobUrl = blobMap[AUTOMERGE_WASM_ROUTE];
+    if (typeof blobUrl === "string" && blobUrl.length > 0) {
+      return [blobUrl, ...cdnUrls];
+    }
+    return [...cdnUrls];
   }
-  return AUTOMERGE_WASM_GATEWAY_URL;
+  return [AUTOMERGE_WASM_GATEWAY_URL, ...cdnUrls];
+}
+
+export function resolveAutomergeWasmUrl(win?: ModulethBlobWindow): string {
+  return resolveAutomergeWasmCandidates(win)[0];
+}
+
+export async function computeSha256Hex(bytes: Uint8Array): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", bytes as BufferSource);
+  const view = new Uint8Array(digest);
+  let out = "";
+  for (let i = 0; i < view.length; i++) {
+    out += view[i].toString(16).padStart(2, "0");
+  }
+  return out;
+}
+
+export async function fetchVerifiedAutomergeWasmBytes(opts?: {
+  win?: ModulethBlobWindow;
+  fetchImpl?: typeof fetch;
+  cdnUrls?: readonly string[];
+  expectedSha256?: string;
+}): Promise<{ bytes: Uint8Array; url: string }> {
+  const fetchFn =
+    opts?.fetchImpl ??
+    (typeof fetch !== "undefined" ? fetch.bind(globalThis) : undefined);
+  if (!fetchFn) {
+    throw new Error("Global fetch unavailable to load Automerge WASM");
+  }
+  const expected = (opts?.expectedSha256 ?? AUTOMERGE_WASM_SHA256).toLowerCase();
+  const candidates = resolveAutomergeWasmCandidates(opts?.win, opts?.cdnUrls);
+  let lastErr: Error | null = null;
+
+  for (const url of candidates) {
+    try {
+      const res = await fetchFn(url);
+      if (!res.ok) {
+        throw new Error(`HTTP ${res.status} fetching ${url}`);
+      }
+      const bytes = new Uint8Array(await res.arrayBuffer());
+      if (
+        bytes.byteLength < 8 ||
+        bytes[0] !== 0x00 ||
+        bytes[1] !== 0x61 ||
+        bytes[2] !== 0x73 ||
+        bytes[3] !== 0x6d
+      ) {
+        throw new Error(`Invalid WASM magic header from ${url}`);
+      }
+      const actualSha = await computeSha256Hex(bytes);
+      if (actualSha !== expected) {
+        throw new Error(
+          `Automerge WASM SHA-256 mismatch from ${url} (expected ${expected.slice(
+            0,
+            12
+          )}…, got ${actualSha.slice(0, 12)}…)`
+        );
+      }
+      return { bytes, url };
+    } catch (err) {
+      lastErr = err as Error;
+    }
+  }
+
+  throw lastErr ?? new Error("All Automerge WASM sources failed");
 }
 
 let wasmInitPromise: Promise<void> | null = null;
@@ -52,8 +131,14 @@ export async function ensureAutomergeWasm(
 ): Promise<void> {
   if (Automerge.isWasmInitialized()) return;
   if (!wasmInitPromise) {
-    const source = wasmInput ?? resolveAutomergeWasmUrl();
-    wasmInitPromise = Automerge.initializeWasm(source).catch((err) => {
+    wasmInitPromise = (async () => {
+      if (wasmInput !== undefined) {
+        await Automerge.initializeWasm(wasmInput);
+        return;
+      }
+      const { bytes } = await fetchVerifiedAutomergeWasmBytes();
+      await Automerge.initializeWasm(bytes);
+    })().catch((err) => {
       wasmInitPromise = null;
       throw err;
     });
