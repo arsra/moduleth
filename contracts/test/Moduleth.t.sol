@@ -514,6 +514,18 @@ contract ModulethTest is Test {
         assertTrue(LibString.contains(standalone, "id=\"moduleth-bundle-map\""));
         assertTrue(LibString.contains(standalone, "script-src blob:; connect-src 'none'"));
         assertEq(_countOccurrences(standalone, "\"path\":\"vendor/preact@10.js\""), 1);
+        // Standalone loader must embed exact on-chain sha256 per asset and never auto-read ?rpc= query params
+        string memory expectedCoreSha = LibString.toHexStringNoPrefix(
+            uint256(sha256(abi.encodePacked(hex"1f8b08", "core-kernel-v1"))),
+            32
+        );
+        assertTrue(
+            LibString.contains(
+                standalone,
+                string.concat("\"sha256\":\"", expectedCoreSha, "\"")
+            )
+        );
+        assertFalse(LibString.contains(standalone, "location.search"));
 
         bytes memory rawCore = frozenApp.rawAsset("modules/official/core@1.js");
         assertEq(rawCore, abi.encodePacked(hex"1f8b08", "core-kernel-v1"));

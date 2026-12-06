@@ -141,15 +141,13 @@ function legacyRpcKey(chainId: number): string {
 
 function loadSavedPrefs(
   chainId: number,
-  storage?: RpcStorageLike | null,
-  queryRpc?: string | null
+  storage?: RpcStorageLike | null
 ): SavedRpcPrefs {
-  const fromQuery = normalizeRpcUrl(queryRpc);
   try {
     const rawSettings = storage?.getItem(settingsKey(chainId));
     if (rawSettings) {
       const parsed = JSON.parse(rawSettings) as Partial<SavedRpcPrefs>;
-      const custom = normalizeRpcUrl(parsed.customRpcUrl) || fromQuery || "";
+      const custom = normalizeRpcUrl(parsed.customRpcUrl) || "";
       return {
         customRpcUrl: custom,
         strictCustomOnly: Boolean(parsed.strictCustomOnly),
@@ -157,12 +155,12 @@ function loadSavedPrefs(
     }
     const legacy = normalizeRpcUrl(storage?.getItem(legacyRpcKey(chainId)));
     return {
-      customRpcUrl: fromQuery || legacy || "",
+      customRpcUrl: legacy || "",
       strictCustomOnly: false,
     };
   } catch {
     return {
-      customRpcUrl: fromQuery || "",
+      customRpcUrl: "",
       strictCustomOnly: false,
     };
   }
@@ -194,7 +192,6 @@ export function createRpcService(opts: {
   config?: RpcConfig;
   fetchImpl?: typeof fetch;
   storage?: RpcStorageLike | null;
-  queryRpc?: string | null;
   defaultPools?: Record<number, string[]>;
 }): RpcService {
   const fetchFn =
@@ -206,19 +203,13 @@ export function createRpcService(opts: {
       : typeof localStorage !== "undefined"
       ? localStorage
       : null;
-  const queryRpc =
-    opts.queryRpc !== undefined
-      ? opts.queryRpc
-      : typeof location !== "undefined"
-      ? new URLSearchParams(location.search).get("rpc")
-      : null;
 
   const timeoutMs = Math.min(
     30_000,
     Math.max(1_000, Number(opts.config?.timeoutMs) || 6_000)
   );
 
-  let prefs = loadSavedPrefs(opts.chainId, storage, queryRpc);
+  let prefs = loadSavedPrefs(opts.chainId, storage);
   let rrCursor = 0;
   let rpcReqId = 1;
   let activeEndpoint: string | null = null;

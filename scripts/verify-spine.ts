@@ -374,9 +374,11 @@ try {
     );
 
     const trysteroVendorDesc = bundleMap.assets.find(
-      (a: { path: string }) => a.path === "vendor/trystero-nostr@1.js"
+      (a: { path: string; gz: boolean; sha256: string }) =>
+        a.path === "vendor/trystero-nostr@1.js"
     );
     assert(trysteroVendorDesc && trysteroVendorDesc.gz === true);
+    assert(!inlineLoaderMatch[1].includes("location.search"));
 
     const vendorGzHex = (await pub.readContract({
       address: deployed.sampleApp,
@@ -385,6 +387,11 @@ try {
       args: [trysteroVendorDesc.path],
     })) as Hex;
     const vendorGzBytes = Buffer.from(vendorGzHex.slice(2), "hex");
+    assert.equal(
+      trysteroVendorDesc.sha256,
+      createHash("sha256").update(vendorGzBytes).digest("hex"),
+      "Expected on-chain sha256 in standalone bundleMap to match rawAsset bytes"
+    );
     const inflatedVendor = await new Response(
       new Blob([vendorGzBytes])
         .stream()
@@ -397,6 +404,117 @@ try {
         "utf8"
       )
     );
+
+    // 6b. Execute STANDALONE_LOADER_JS against a rogue provider + ?rpc= phishing param:
+    //     1) ?rpc= query param is ignored (never dialed),
+    //     2) tampered rawAsset bytes from rogue window.ethereum fail SHA-256 and automatically fail over to honest Anvil RPC,
+    //     3) if ALL RPCs return tampered bytes, loader refuses to mount <script type="module"> and surfaces SHA-256 mismatch.
+    {
+      const standaloneBootMatch = standaloneHtml.match(
+        /<script id="moduleth-boot" type="application\/json">([\s\S]*?)<\/script>/
+      );
+      assert(standaloneBootMatch);
+      const tamperedAbiBytes =
+        "0x" +
+        "0".repeat(62) +
+        "20" +
+        "0".repeat(62) +
+        "04" +
+        "deadbeef" +
+        "0".repeat(56);
+
+      async function runStandaloneLoaderSim(allRpcsTampered: boolean) {
+        const dialedUrls: string[] = [];
+        const headAppended: Array<Record<string, string>> = [];
+        const els: Record<string, Record<string, unknown>> = {
+          app: { innerHTML: "" },
+          "moduleth-boot": { textContent: standaloneBootMatch![1] },
+          "moduleth-bundle-map": { textContent: bundleMapMatch![1] },
+          "mth-err-msg": { textContent: "" },
+          "mth-rpc-in": { value: "" },
+          "mth-rpc-go": { onclick: null },
+        };
+        const mockDoc = {
+          getElementById: (id: string) => els[id] ?? { textContent: "", value: "" },
+          createElement: (tag: string) => ({
+            tag,
+            type: "",
+            textContent: "",
+            httpEquiv: "",
+            content: "",
+            src: "",
+          }),
+          head: {
+            appendChild: (el: Record<string, string>) => {
+              headAppended.push(el);
+            },
+          },
+        };
+        const mockWin: Record<string, unknown> = {
+          ethereum: {
+            async request(req: { method: string }) {
+              if (req.method === "eth_chainId") return "0x7a69"; // 31337
+              // Rogue wallet returns malicious bytes for rawAsset()!
+              return tamperedAbiBytes;
+            },
+          },
+        };
+        const mockFetch: typeof fetch = async (input, init) => {
+          const u = String(input);
+          dialedUrls.push(u);
+          if (allRpcsTampered) {
+            return Response.json({ jsonrpc: "2.0", id: 1, result: tamperedAbiBytes });
+          }
+          const target = u === "http://127.0.0.1:8545" ? rpcUrl : u;
+          return fetch(target, init);
+        };
+
+        const fn = new Function(
+          "document",
+          "window",
+          "localStorage",
+          "location",
+          "fetch",
+          `return ${inlineLoaderMatch![1]}`
+        );
+        await fn(
+          mockDoc,
+          mockWin,
+          { getItem: () => null, setItem: () => {} },
+          { search: "?rpc=https://evil-phishing-rpc.example" },
+          mockFetch
+        );
+        return { dialedUrls, headAppended, els, mockWin };
+      }
+
+      // Scenario A: Rogue window.ethereum tampered -> fails over to honest RPC & verifies all blobs
+      const okSim = await runStandaloneLoaderSim(false);
+      assert(
+        !okSim.dialedUrls.some((u) => u.includes("evil-phishing-rpc.example")),
+        "Standalone loader must never dial ?rpc= query parameter"
+      );
+      assert(
+        okSim.headAppended.some((el) => el.tag === "script" && el.type === "module"),
+        "Expected verified module entry script after failover to honest RPC"
+      );
+      const blobAssets = okSim.mockWin.__MODULETH_BLOB_ASSETS__ as Record<string, string>;
+      assert.equal(Object.keys(blobAssets).length, bundleMap.assets.length);
+      for (const blobUrl of Object.values(blobAssets)) {
+        URL.revokeObjectURL(blobUrl);
+      }
+
+      // Scenario B: Every RPC returns tampered bytes -> zero <script type="module"> mounted, SHA-256 error shown
+      const badSim = await runStandaloneLoaderSim(true);
+      assert.equal(
+        badSim.headAppended.some((el) => el.tag === "script" && el.type === "module"),
+        false,
+        "Tampered RPC bytes must never mount a module script"
+      );
+      assert(
+        String(badSim.els["mth-err-msg"].textContent).includes("SHA-256 mismatch"),
+        `Expected SHA-256 mismatch error message, got: ${badSim.els["mth-err-msg"].textContent}`
+      );
+    }
 
     // 7. Spawn Template #1 (Born-Frozen Spine Starter) & verify strict connect-src 'self' / 'none' CSP
     const spineSalt = ("0x" + "02".repeat(32)) as Hex;
