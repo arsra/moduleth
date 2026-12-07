@@ -1,0 +1,36 @@
+{
+  "id": "official/docs",
+  "version": 1,
+  "label": "Collaborative Docs",
+  "description": "Real-time collaborative Markdown document editor backed by Automerge CRDT character-level splicing, safe zero-dependency preview, interactive checklists, and IndexedDB persistence.",
+  "configSchema": {
+    "type": "object",
+    "properties": {
+      "defaultMode": {
+        "type": "string",
+        "enum": ["split", "edit", "preview"],
+        "default": "split",
+        "title": "Default View Mode",
+        "description": "Initial editor layout: side-by-side Split, Edit only, or Preview only."
+      },
+      "defaultTitle": {
+        "type": "string",
+        "default": "Shared Notes",
+        "title": "Default Document Title Placeholder",
+        "description": "Placeholder title displayed before collaborators enter a document title."
+      },
+      "placeholder": {
+        "type": "string",
+        "default": "",
+        "title": "Editor Placeholder Text",
+        "description": "Optional placeholder shown in an empty document."
+      },
+      "readOnly": {
+        "type": "boolean",
+        "default": false,
+        "title": "Read-Only Preview",
+        "description": "Display the collaborative document in read-only preview mode."
+      }
+    }
+  }
+}

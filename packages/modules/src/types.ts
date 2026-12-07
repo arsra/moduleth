@@ -101,6 +101,9 @@ export interface CrdtDocSyncStatus {
 export interface OpenCrdtDocumentOptions<
   T extends Record<string, unknown> = Record<string, unknown>,
 > {
+  /** Pre-serialized initial Automerge document bytes (Automerge Cookbook shared-ancestry pattern) */
+  genesisBytes?: Uint8Array;
+  /** Optional fallback initializer when `genesisBytes` is not supplied */
   init?: (draft: T) => void;
   persistence?: "indexeddb" | "memory";
 }

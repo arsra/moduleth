@@ -27,6 +27,23 @@ export interface WhiteboardDoc extends Record<string, unknown> {
   clearedAt: number;
 }
 
+/**
+ * Pre-serialized Automerge initial document (`{ strokes: {}, clearedAt: 0 }`)
+ * following the official Automerge Cookbook "Setting up an initial document structure" pattern.
+ */
+export const WHITEBOARD_GENESIS_BYTES = new Uint8Array([
+  133, 111, 74, 131, 17, 93, 243, 209, 0, 152, 1, 1, 16, 185, 2, 51, 39, 232,
+  96, 71, 164, 134, 17, 222, 238, 211, 62, 214, 109, 1, 116, 156, 189, 186,
+  191, 62, 158, 153, 185, 142, 79, 111, 255, 45, 241, 107, 150, 226, 89, 74,
+  236, 180, 72, 194, 248, 137, 222, 9, 243, 74, 215, 228, 7, 1, 2, 3, 2, 19, 2,
+  35, 6, 53, 17, 64, 2, 86, 2, 8, 21, 19, 33, 2, 35, 3, 52, 1, 66, 3, 86, 3,
+  87, 1, 128, 1, 2, 127, 0, 127, 1, 127, 2, 127, 141, 236, 220, 216, 6, 127,
+  15, 105, 110, 105, 116, 32, 119, 104, 105, 116, 101, 98, 111, 97, 114, 100,
+  127, 0, 127, 7, 126, 9, 99, 108, 101, 97, 114, 101, 100, 65, 116, 7, 115,
+  116, 114, 111, 107, 101, 115, 2, 0, 126, 2, 127, 2, 126, 1, 0, 126, 20, 0, 0,
+  2, 0, 0,
+]);
+
 export function initWhiteboardDoc(draft: WhiteboardDoc): void {
   draft.strokes = {};
   draft.clearedAt = 0;

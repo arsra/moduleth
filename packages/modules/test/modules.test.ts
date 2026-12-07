@@ -73,15 +73,29 @@ import {
   resolveAutomergeWasmUrl,
 } from "../src/automerge.ts";
 import {
+  WHITEBOARD_GENESIS_BYTES,
   addStrokeToDoc,
   clearWhiteboardDoc,
   eraseStrokeById,
   getOrderedStrokes,
   hitTestStroke,
-  initWhiteboardDoc,
   undoLastAuthorStroke,
   type WhiteboardDoc,
 } from "../src/whiteboard-model.ts";
+import {
+  DOCS_GENESIS_BYTES,
+  applyToolbarAction,
+  computeTextSplice,
+  countWords,
+  parseInlineTokens,
+  parseMarkdownBlocks,
+  readDocText,
+  remapCursorAfterRemoteDiff,
+  sanitizeMarkdownUrl,
+  spliceDocField,
+  toggleChecklistLine,
+  type SharedDocsDoc,
+} from "../src/docs-model.ts";
 import {
   DEFAULT_PUBLIC_RPC_POOLS,
   RpcExecutionError,
@@ -1161,11 +1175,16 @@ const crdtBob = createCrdtService({
 });
 
 const wbAlice = await crdtAlice.openDocument<WhiteboardDoc>("whiteboard", {
-  init: initWhiteboardDoc,
+  genesisBytes: WHITEBOARD_GENESIS_BYTES,
 });
 const wbBob = await crdtBob.openDocument<WhiteboardDoc>("whiteboard", {
-  init: initWhiteboardDoc,
+  genesisBytes: WHITEBOARD_GENESIS_BYTES,
 });
+assert.deepEqual(
+  wbAlice.getHeads(),
+  wbBob.getHeads(),
+  "Offline peers loading WHITEBOARD_GENESIS_BYTES must share identical root heads"
+);
 
 // Both Alice and Bob draw offline while gated (0 sockets open), then enter the P2P room
 const sAlice1 = addStrokeToDoc(wbAlice, {
@@ -1264,7 +1283,7 @@ const crdtAliceReloaded = createCrdtService({
 });
 const wbReloaded = await crdtAliceReloaded.openDocument<WhiteboardDoc>(
   "whiteboard",
-  { init: initWhiteboardDoc }
+  { genesisBytes: WHITEBOARD_GENESIS_BYTES }
 );
 assert.deepEqual(
   getOrderedStrokes(wbReloaded.getDoc()).map((s) => s.id),
@@ -1507,6 +1526,149 @@ assert.deepEqual(
   [0, 2, 1]
 );
 
+/*//////////////////////////////////////////////////////////////
+              7. COLLABORATIVE DOCS CRDT + MARKDOWN TESTS
+//////////////////////////////////////////////////////////////*/
+
+assert.deepEqual(computeTextSplice("hello world", "hello brave world"), {
+  index: 6,
+  deleteCount: 0,
+  insertText: "brave ",
+});
+assert.deepEqual(computeTextSplice("hello brave world", "hello world"), {
+  index: 6,
+  deleteCount: 6,
+  insertText: "",
+});
+assert.equal(computeTextSplice("same", "same"), null);
+
+// Cursor remapping when remote peer inserts/deletes before vs after caret
+assert.deepEqual(
+  remapCursorAfterRemoteDiff("hello world", "PREFIX hello world", 6, 11),
+  { start: 13, end: 18 }
+);
+assert.deepEqual(
+  remapCursorAfterRemoteDiff("hello world", "hello world SUFFIX", 0, 5),
+  { start: 0, end: 5 }
+);
+
+// Toolbar formatting & checklist toggle
+{
+  const bolded = applyToolbarAction("hello world", 6, 11, "bold");
+  assert.equal(bolded.nextText, "hello **world**");
+  assert.equal(bolded.nextStart, 8);
+  assert.equal(bolded.nextEnd, 13);
+
+  const heading = applyToolbarAction("Title\nBody", 0, 5, "h1");
+  assert.equal(heading.nextText, "# Title\nBody");
+
+  const toggled1 = toggleChecklistLine("- [ ] Ship docs\n- [x] Ship board", 0);
+  assert.equal(toggled1, "- [x] Ship docs\n- [x] Ship board");
+  const toggled2 = toggleChecklistLine(toggled1, 1);
+  assert.equal(toggled2, "- [x] Ship docs\n- [ ] Ship board");
+}
+
+// Safe zero-dep Markdown parser + URL scheme sanitization (blocks javascript:/data:)
+assert.equal(sanitizeMarkdownUrl("https://ethereum.org"), "https://ethereum.org");
+assert.equal(sanitizeMarkdownUrl("mailto:hi@example.com"), "mailto:hi@example.com");
+assert.equal(sanitizeMarkdownUrl("javascript:alert(1)"), null);
+assert.equal(sanitizeMarkdownUrl("data:text/html,<script>alert(1)</script>"), null);
+
+{
+  const inline = parseInlineTokens(
+    "Hello **bold** *em* `code` [ok](https://example.com) [xss](javascript:alert(1))"
+  );
+  assert.equal(inline.some((t) => t.type === "bold"), true);
+  assert.equal(inline.some((t) => t.type === "italic"), true);
+  assert.equal(inline.some((t) => t.type === "code" && t.text === "code"), true);
+  assert.equal(
+    inline.some((t) => t.type === "link" && t.href === "https://example.com"),
+    true
+  );
+  assert.equal(
+    inline.some((t) => t.type === "link" && t.href.includes("javascript:")),
+    false
+  );
+
+  const blocks = parseMarkdownBlocks(
+    "# Roadmap\n\n- [ ] Task A\n- [x] Task B\n\n> Quoted line\n\n```ts\nconst x = 1;\n```\n\n---"
+  );
+  assert.equal(blocks[0].type, "heading");
+  assert.equal(blocks[1].type, "list");
+  if (blocks[1].type === "list") {
+    assert.equal(blocks[1].items.length, 2);
+    assert.equal(blocks[1].items[0].checked, false);
+    assert.equal(blocks[1].items[1].checked, true);
+  }
+  assert.equal(blocks[2].type, "quote");
+  assert.equal(blocks[3].type, "code");
+  assert.equal(blocks[4].type, "hr");
+  assert.equal(countWords("one two\nthree"), 3);
+}
+
+// Live two-peer Automerge WASM CRDT character-level splice convergence
+{
+  const docsHub = createInMemoryMesh("moduleth:31337:docs-crdt");
+  const peerA = docsHub.connectPeer("docs-peer-a");
+  const peerB = docsHub.connectPeer("docs-peer-b");
+
+  const crdtA = createCrdtService({
+    transport: peerA,
+    persistence: createMemoryCrdtPersistence(),
+    wasmInput: wasmBytes,
+  });
+  const crdtB = createCrdtService({
+    transport: peerB,
+    persistence: createMemoryCrdtPersistence(),
+    wasmInput: wasmBytes,
+  });
+
+  const handleA = await crdtA.openDocument<SharedDocsDoc>("docs", {
+    genesisBytes: DOCS_GENESIS_BYTES,
+  });
+  const handleB = await crdtB.openDocument<SharedDocsDoc>("docs", {
+    genesisBytes: DOCS_GENESIS_BYTES,
+  });
+  assert.deepEqual(
+    handleA.getHeads(),
+    handleB.getHeads(),
+    "Offline peers loading DOCS_GENESIS_BYTES must share identical root heads"
+  );
+
+  handleA.change((draft) => {
+    spliceDocField(draft, "title", "Spec 🚀", "alice");
+    spliceDocField(draft, "content", "Line 1\nLine 2", "alice");
+  });
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(readDocText(handleB.getDoc(), "title"), "Spec 🚀");
+  assert.equal(readDocText(handleB.getDoc(), "content"), "Line 1\nLine 2");
+
+  // Concurrent offline edits at different positions converge cleanly on reconnect
+  await peerB.leaveRoom();
+  handleA.change((draft) => {
+    spliceDocField(draft, "content", "Line 1 (edited by A)\nLine 2", "alice");
+  });
+  handleB.change((draft) => {
+    spliceDocField(draft, "content", "Line 1\nLine 2 (edited by B)", "bob");
+  });
+
+  await peerB.enterRoom();
+  await handleB.syncNow();
+  await new Promise((r) => setTimeout(r, 40));
+
+  assert.equal(
+    readDocText(handleA.getDoc(), "content"),
+    readDocText(handleB.getDoc(), "content")
+  );
+  assert.equal(
+    readDocText(handleA.getDoc(), "content"),
+    "Line 1 (edited by A)\nLine 2 (edited by B)"
+  );
+
+  crdtA.destroy();
+  crdtB.destroy();
+}
+
 console.log(
-  "modules unit tests (trystero + chat + admin + automerge WASM/whiteboard + rpc failover + board ABI) passed"
+  "modules unit tests (trystero + chat + admin + automerge WASM/whiteboard/docs + rpc failover + board ABI) passed"
 );

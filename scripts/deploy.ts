@@ -169,6 +169,16 @@ const ASSET_SPECS: AssetSpec[] = [
     diskRelPath: "packages/modules/dist/whiteboard.manifest.json",
     requiresAutomerge: true,
   },
+  {
+    key: "official/docs",
+    diskRelPath: "packages/modules/dist/docs.js.gz",
+    requiresAutomerge: true,
+  },
+  {
+    key: "official/docs.manifest",
+    diskRelPath: "packages/modules/dist/docs.manifest.json",
+    requiresAutomerge: true,
+  },
   { key: "official/rpc", diskRelPath: "packages/modules/dist/rpc.js.gz" },
   {
     key: "official/rpc.manifest",
@@ -719,6 +729,7 @@ export async function deployModulethSuite(
 
   let automergeId: Hex | undefined;
   let whiteboardId: Hex | undefined;
+  let docsId: Hex | undefined;
   if (!opts.skipAutomerge) {
     automergeId = await ensurePublished({
       namespace: "official",
@@ -783,6 +794,31 @@ export async function deployModulethSuite(
       imports: [
         ...preactImports,
         { specifier: "@moduleth/whiteboard", routePath: "modules/official/whiteboard@1.js" },
+      ],
+    });
+
+    docsId = await ensurePublished({
+      namespace: "official",
+      slug: "docs",
+      kind: 2,
+      label: "Docs",
+      entrySpecifier: "@moduleth/docs",
+      manifestPointers: ptrs("official/docs.manifest"),
+      provides: [],
+      requires: [capCrdt],
+      extension: zeroAddress,
+      assets: [
+        preactAsset,
+        {
+          routePath: "modules/official/docs@1.js",
+          pointers: ptrs("official/docs"),
+          contentType: "application/javascript",
+          gzipped: true,
+        },
+      ],
+      imports: [
+        ...preactImports,
+        { specifier: "@moduleth/docs", routePath: "modules/official/docs@1.js" },
       ],
     });
   }
@@ -933,18 +969,19 @@ export async function deployModulethSuite(
   });
 
   let collabTplId: bigint | undefined;
-  if (!opts.skipAutomerge && automergeId && whiteboardId) {
+  if (!opts.skipAutomerge && automergeId && whiteboardId && docsId) {
     collabTplId = await ensureTemplate({
       slug: "collab-workspace",
       title: "Collaborative Workspace",
       description:
-        "Full-stack on-chain workspace combining Trystero P2P Chat, Automerge WASM Whiteboard, resilient JSON-RPC pool, and permanent On-Chain Board",
+        "Full-stack on-chain workspace combining Trystero P2P Chat, Automerge CRDT Docs & Whiteboard, resilient JSON-RPC pool, and permanent On-Chain Board",
       baseModules: [
         { moduleId: coreId, version: 1 },
         { moduleId: trysteroId, version: 1 },
         { moduleId: automergeId, version: 1 },
         { moduleId: rpcId, version: 1 },
         { moduleId: chatId, version: 1 },
+        { moduleId: docsId, version: 1 },
         { moduleId: whiteboardId, version: 1 },
         { moduleId: boardId, version: 1 },
       ],
@@ -956,6 +993,14 @@ export async function deployModulethSuite(
             maxMessages: 200,
             welcomeBanner:
               "Collaborative Workspace Chat — signed locally via WebCrypto P-256 & EIP-712 wallet delegations.",
+          }),
+          extensionData: "0x",
+        },
+        {
+          moduleId: docsId,
+          configJson: JSON.stringify({
+            defaultMode: "split",
+            defaultTitle: "Workspace Notes",
           }),
           extensionData: "0x",
         },

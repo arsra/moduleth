@@ -79,6 +79,7 @@ const entries = [
   { name: "admin", entry: "../src/admin.tsx" },
   { name: "automerge", entry: "../src/automerge.ts" },
   { name: "whiteboard", entry: "../src/whiteboard.tsx" },
+  { name: "docs", entry: "../src/docs.tsx" },
   { name: "rpc", entry: "../src/rpc.tsx" },
   { name: "board", entry: "../src/board.tsx" },
 ];
@@ -112,6 +113,7 @@ for (const manifestFile of [
   "chat.manifest.json",
   "automerge.manifest.json",
   "whiteboard.manifest.json",
+  "docs.manifest.json",
   "rpc.manifest.json",
   "board.manifest.json",
 ]) {

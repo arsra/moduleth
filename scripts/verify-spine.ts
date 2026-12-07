@@ -32,9 +32,9 @@ import {
   createMemoryCrdtPersistence,
 } from "../packages/modules/src/automerge.ts";
 import {
+  WHITEBOARD_GENESIS_BYTES,
   addStrokeToDoc,
   getOrderedStrokes,
-  initWhiteboardDoc,
   type WhiteboardDoc,
 } from "../packages/modules/src/whiteboard-model.ts";
 import { createRpcService } from "../packages/modules/src/rpc-pool.ts";
@@ -654,6 +654,10 @@ try {
       "./modules/official/whiteboard@1.js"
     );
     assert.equal(
+      wsImportmap.imports["@moduleth/docs"],
+      "./modules/official/docs@1.js"
+    );
+    assert.equal(
       wsImportmap.imports["@moduleth/rpc"],
       "./modules/official/rpc@1.js"
     );
@@ -667,7 +671,7 @@ try {
     );
     assert(wsBootMatch);
     const wsBoot = JSON.parse(wsBootMatch[1]);
-    assert.equal(wsBoot.modules.length, 7);
+    assert.equal(wsBoot.modules.length, 8);
     const wsBoardEntry = wsBoot.modules.find(
       (m: { name: string }) => m.name === "official/board"
     );
@@ -714,7 +718,7 @@ try {
     assert.equal(wasmIdentitySub.body.equals(diskWasmRaw), true);
 
     // Verify all Milestone 3 module manifests served from SSTORE2 chunks
-    for (const slug of ["automerge", "whiteboard", "rpc", "board"]) {
+    for (const slug of ["automerge", "whiteboard", "docs", "rpc", "board"]) {
       const mRes = await fetch(
         `${baseUrl}/app/31337/${deployed.workspaceApp}/manifests/official/${slug}.json`
       );
@@ -844,10 +848,10 @@ try {
         wasmInput: decompressedWasm,
       });
       const doc1 = await crdt1.openDocument<WhiteboardDoc>("whiteboard", {
-        init: initWhiteboardDoc,
+        genesisBytes: WHITEBOARD_GENESIS_BYTES,
       });
       const doc2 = await crdt2.openDocument<WhiteboardDoc>("whiteboard", {
-        init: initWhiteboardDoc,
+        genesisBytes: WHITEBOARD_GENESIS_BYTES,
       });
       addStrokeToDoc(doc1, {
         id: "spine-stroke-1",

@@ -2,12 +2,12 @@ import { render } from "preact";
 import { useEffect, useRef, useState } from "preact/hooks";
 import type { AppContext, ModuleDefinition } from "@moduleth/core";
 import {
+  WHITEBOARD_GENESIS_BYTES,
   addStrokeToDoc,
   clearWhiteboardDoc,
   eraseStrokeById,
   getOrderedStrokes,
   hitTestStroke,
-  initWhiteboardDoc,
   undoLastAuthorStroke,
   type WhiteboardConfig,
   type WhiteboardDoc,
@@ -582,7 +582,7 @@ const whiteboardModule: ModuleDefinition<WhiteboardConfig> = {
     if (!activeDocHandle) {
       const crdt = await ctx.services.waitFor<CrdtService>("crdt", 15_000);
       activeDocHandle = await crdt.openDocument<WhiteboardDoc>("whiteboard", {
-        init: initWhiteboardDoc,
+        genesisBytes: WHITEBOARD_GENESIS_BYTES,
       });
     }
   },

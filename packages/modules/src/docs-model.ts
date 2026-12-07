@@ -1,0 +1,549 @@
+import * as Automerge from "@automerge/automerge/slim";
+
+export type DocsViewMode = "edit" | "split" | "preview";
+
+export interface DocsConfig {
+  defaultMode?: DocsViewMode;
+  defaultTitle?: string;
+  placeholder?: string;
+  readOnly?: boolean;
+}
+
+export interface SharedDocsDoc extends Record<string, unknown> {
+  title: Automerge.Text;
+  content: Automerge.Text;
+  updatedAt: number;
+  lastEditor: string;
+}
+
+/**
+ * Pre-serialized Automerge initial document (`{ title: Text(""), content: Text(""), updatedAt: 0, lastEditor: "" }`)
+ * following the official Automerge Cookbook "Setting up an initial document structure" pattern.
+ */
+export const DOCS_GENESIS_BYTES = new Uint8Array([
+  133, 111, 74, 131, 76, 209, 187, 217, 0, 169, 1, 1, 16, 194, 230, 195, 243,
+  75, 35, 67, 69, 150, 196, 133, 230, 238, 213, 121, 238, 1, 75, 225, 47, 161,
+  24, 5, 32, 100, 170, 29, 232, 64, 31, 92, 67, 122, 83, 180, 162, 49, 94, 123,
+  209, 226, 120, 113, 178, 156, 103, 106, 232, 131, 7, 1, 2, 3, 2, 19, 2, 35,
+  6, 53, 11, 64, 2, 86, 2, 8, 21, 36, 33, 2, 35, 5, 52, 1, 66, 5, 86, 5, 87, 1,
+  128, 1, 2, 127, 0, 127, 1, 127, 4, 127, 141, 236, 220, 216, 6, 127, 9, 105,
+  110, 105, 116, 32, 100, 111, 99, 115, 127, 0, 127, 7, 124, 7, 99, 111, 110,
+  116, 101, 110, 116, 10, 108, 97, 115, 116, 69, 100, 105, 116, 111, 114, 5,
+  116, 105, 116, 108, 101, 9, 117, 112, 100, 97, 116, 101, 100, 65, 116, 4, 0,
+  2, 2, 126, 125, 2, 4, 124, 4, 1, 4, 1, 124, 0, 6, 0, 20, 0, 4, 0, 0,
+]);
+
+export function initDocsDoc(draft: SharedDocsDoc): void {
+  draft.title = new Automerge.Text("");
+  draft.content = new Automerge.Text("");
+  draft.updatedAt = 0;
+  draft.lastEditor = "";
+}
+
+export function readDocText(
+  doc: SharedDocsDoc,
+  field: "title" | "content"
+): string {
+  const val = doc[field];
+  if (typeof val === "string") return val;
+  if (val && typeof val.toString === "function") return val.toString();
+  return "";
+}
+
+export interface TextSpliceOp {
+  index: number;
+  deleteCount: number;
+  insertText: string;
+}
+
+/**
+ * Computes a minimal single-range splice transforming `prev` into `next`
+ * by trimming their common prefix and suffix.
+ */
+export function computeTextSplice(prev: string, next: string): TextSpliceOp | null {
+  if (prev === next) return null;
+
+  let start = 0;
+  const minLen = Math.min(prev.length, next.length);
+  while (start < minLen && prev.charCodeAt(start) === next.charCodeAt(start)) {
+    start++;
+  }
+
+  let prevEnd = prev.length;
+  let nextEnd = next.length;
+  while (
+    prevEnd > start &&
+    nextEnd > start &&
+    prev.charCodeAt(prevEnd - 1) === next.charCodeAt(nextEnd - 1)
+  ) {
+    prevEnd--;
+    nextEnd--;
+  }
+
+  return {
+    index: start,
+    deleteCount: prevEnd - start,
+    insertText: next.slice(start, nextEnd),
+  };
+}
+
+/**
+ * Applies a character-level `Automerge.Text` CRDT splice diff (code-point safe, including emoji)
+ * inside an `Automerge.change` callback.
+ */
+export function spliceDocField(
+  draft: SharedDocsDoc,
+  field: "title" | "content",
+  nextValue: string,
+  editorLabel?: string
+): boolean {
+  let textObj = draft[field];
+  if (!textObj || typeof textObj.insertAt !== "function") {
+    textObj = new Automerge.Text("");
+    draft[field] = textObj;
+  }
+
+  const prevChars = Array.from(textObj.toString());
+  const nextChars = Array.from(nextValue);
+
+  let start = 0;
+  const minLen = Math.min(prevChars.length, nextChars.length);
+  while (start < minLen && prevChars[start] === nextChars[start]) {
+    start++;
+  }
+
+  let prevEnd = prevChars.length;
+  let nextEnd = nextChars.length;
+  while (
+    prevEnd > start &&
+    nextEnd > start &&
+    prevChars[prevEnd - 1] === nextChars[nextEnd - 1]
+  ) {
+    prevEnd--;
+    nextEnd--;
+  }
+
+  const deleteCount = prevEnd - start;
+  const inserted = nextChars.slice(start, nextEnd);
+  if (deleteCount === 0 && inserted.length === 0) return false;
+
+  if (deleteCount > 0) {
+    textObj.deleteAt(start, deleteCount);
+  }
+  if (inserted.length > 0) {
+    // Chunk large pastes so `...spread` never hits JS call-stack argument limits
+    const CHUNK = 2048;
+    for (let offset = 0; offset < inserted.length; offset += CHUNK) {
+      textObj.insertAt(start + offset, ...inserted.slice(offset, offset + CHUNK));
+    }
+  }
+
+  draft.updatedAt = Date.now();
+  if (editorLabel) {
+    draft.lastEditor = editorLabel;
+  }
+  return true;
+}
+
+/**
+ * Adjusts a local cursor/selection range when a remote CRDT update edits `prevText` -> `nextText`
+ * so the user's caret stays anchored to the same surrounding text.
+ */
+export function remapCursorAfterRemoteDiff(
+  prevText: string,
+  nextText: string,
+  selStart: number,
+  selEnd: number
+): { start: number; end: number } {
+  const op = computeTextSplice(prevText, nextText);
+  if (!op) return { start: selStart, end: selEnd };
+
+  const delta = op.insertText.length - op.deleteCount;
+  const delEnd = op.index + op.deleteCount;
+
+  const mapPos = (pos: number): number => {
+    if (pos <= op.index) return pos;
+    if (pos >= delEnd) return Math.max(0, pos + delta);
+    return op.index + op.insertText.length;
+  };
+
+  return {
+    start: Math.min(nextText.length, mapPos(selStart)),
+    end: Math.min(nextText.length, mapPos(selEnd)),
+  };
+}
+
+export type ToolbarAction =
+  | "bold"
+  | "italic"
+  | "code"
+  | "h1"
+  | "h2"
+  | "bullet"
+  | "ordered"
+  | "checklist"
+  | "quote"
+  | "codeblock"
+  | "link"
+  | "hr";
+
+export function applyToolbarAction(
+  text: string,
+  selStart: number,
+  selEnd: number,
+  action: ToolbarAction
+): { nextText: string; nextStart: number; nextEnd: number } {
+  const start = Math.max(0, Math.min(selStart, text.length));
+  const end = Math.max(start, Math.min(selEnd, text.length));
+  const selected = text.slice(start, end);
+
+  const wrapInline = (before: string, after: string, fallback: string) => {
+    const inner = selected || fallback;
+    const replacement = `${before}${inner}${after}`;
+    const nextText = text.slice(0, start) + replacement + text.slice(end);
+    return {
+      nextText,
+      nextStart: start + before.length,
+      nextEnd: start + before.length + inner.length,
+    };
+  };
+
+  const prefixLines = (prefix: string, fallback: string) => {
+    const lineStart = text.lastIndexOf("\n", Math.max(0, start - 1)) + 1;
+    const rawLineEnd = text.indexOf("\n", end);
+    const lineEnd = rawLineEnd === -1 ? text.length : rawLineEnd;
+    const block = text.slice(lineStart, lineEnd);
+    const lines = (block || fallback).split("\n");
+    const updated = lines
+      .map((line, idx) => {
+        const p = prefix === "1. " ? `${idx + 1}. ` : prefix;
+        return line.startsWith(p) ? line.slice(p.length) : `${p}${line}`;
+      })
+      .join("\n");
+    const nextText = text.slice(0, lineStart) + updated + text.slice(lineEnd);
+    return {
+      nextText,
+      nextStart: lineStart,
+      nextEnd: lineStart + updated.length,
+    };
+  };
+
+  switch (action) {
+    case "bold":
+      return wrapInline("**", "**", "bold text");
+    case "italic":
+      return wrapInline("*", "*", "italic text");
+    case "code":
+      return wrapInline("`", "`", "code");
+    case "h1":
+      return prefixLines("# ", "Heading");
+    case "h2":
+      return prefixLines("## ", "Section");
+    case "bullet":
+      return prefixLines("- ", "List item");
+    case "ordered":
+      return prefixLines("1. ", "List item");
+    case "checklist":
+      return prefixLines("- [ ] ", "Task item");
+    case "quote":
+      return prefixLines("> ", "Quote");
+    case "codeblock": {
+      const inner = selected || "const hello = 'world';";
+      const prefix = start > 0 && text[start - 1] !== "\n" ? "\n```\n" : "```\n";
+      const suffix = end < text.length && text[end] !== "\n" ? "\n```\n" : "\n```";
+      const nextText = text.slice(0, start) + prefix + inner + suffix + text.slice(end);
+      return {
+        nextText,
+        nextStart: start + prefix.length,
+        nextEnd: start + prefix.length + inner.length,
+      };
+    }
+    case "link": {
+      const label = selected || "link text";
+      const urlPlaceholder = "https://";
+      const replacement = `[${label}](${urlPlaceholder})`;
+      const nextText = text.slice(0, start) + replacement + text.slice(end);
+      const urlStart = start + label.length + 3;
+      return {
+        nextText,
+        nextStart: urlStart,
+        nextEnd: urlStart + urlPlaceholder.length,
+      };
+    }
+    case "hr": {
+      const insert =
+        (start > 0 && text[start - 1] !== "\n" ? "\n" : "") + "\n---\n\n";
+      const nextText = text.slice(0, start) + insert + text.slice(end);
+      const caret = start + insert.length;
+      return { nextText, nextStart: caret, nextEnd: caret };
+    }
+  }
+}
+
+/**
+ * Toggles a Markdown checklist checkbox on the given 0-based source line index.
+ */
+export function toggleChecklistLine(text: string, lineIndex: number): string {
+  const lines = text.split("\n");
+  if (lineIndex < 0 || lineIndex >= lines.length) return text;
+  const line = lines[lineIndex];
+  const unchecked = line.match(/^(\s*[-*]\s+)\[ \](\s+.*)?$/);
+  if (unchecked) {
+    lines[lineIndex] = `${unchecked[1]}[x]${unchecked[2] || ""}`;
+    return lines.join("\n");
+  }
+  const checked = line.match(/^(\s*[-*]\s+)\[[xX]\](\s+.*)?$/);
+  if (checked) {
+    lines[lineIndex] = `${checked[1]}[ ]${checked[2] || ""}`;
+    return lines.join("\n");
+  }
+  return text;
+}
+
+/*//////////////////////////////////////////////////////////////
+              SAFE ZERO-DEP MARKDOWN AST PARSER
+//////////////////////////////////////////////////////////////*/
+
+export type InlineToken =
+  | { type: "text"; text: string }
+  | { type: "bold"; children: InlineToken[] }
+  | { type: "italic"; children: InlineToken[] }
+  | { type: "strike"; children: InlineToken[] }
+  | { type: "code"; text: string }
+  | { type: "link"; label: string; href: string };
+
+export type MarkdownBlock =
+  | { type: "heading"; level: 1 | 2 | 3 | 4; text: string }
+  | { type: "code"; lang: string; code: string }
+  | { type: "quote"; lines: string[] }
+  | { type: "hr" }
+  | {
+      type: "list";
+      ordered: boolean;
+      items: Array<{ text: string; checked?: boolean; lineIndex: number }>;
+    }
+  | { type: "paragraph"; text: string };
+
+export function sanitizeMarkdownUrl(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (/^(https?:|mailto:)/i.test(trimmed)) {
+    return trimmed;
+  }
+  return null;
+}
+
+export function parseInlineTokens(input: string): InlineToken[] {
+  const tokens: InlineToken[] = [];
+  let i = 0;
+  let plain = "";
+
+  const flushPlain = () => {
+    if (plain) {
+      tokens.push({ type: "text", text: plain });
+      plain = "";
+    }
+  };
+
+  while (i < input.length) {
+    // Inline code: `...`
+    if (input[i] === "`") {
+      const end = input.indexOf("`", i + 1);
+      if (end > i + 1) {
+        flushPlain();
+        tokens.push({ type: "code", text: input.slice(i + 1, end) });
+        i = end + 1;
+        continue;
+      }
+    }
+
+    // Link: [label](url)
+    if (input[i] === "[") {
+      const closeBracket = input.indexOf("]", i + 1);
+      if (closeBracket > i + 1 && input[closeBracket + 1] === "(") {
+        const closeParen = input.indexOf(")", closeBracket + 2);
+        if (closeParen > closeBracket + 2) {
+          const label = input.slice(i + 1, closeBracket);
+          const rawUrl = input.slice(closeBracket + 2, closeParen);
+          const safeHref = sanitizeMarkdownUrl(rawUrl);
+          if (safeHref) {
+            flushPlain();
+            tokens.push({ type: "link", label, href: safeHref });
+            i = closeParen + 1;
+            continue;
+          }
+        }
+      }
+    }
+
+    // Bold: **...**
+    if (input[i] === "*" && input[i + 1] === "*") {
+      const end = input.indexOf("**", i + 2);
+      if (end > i + 2) {
+        flushPlain();
+        tokens.push({
+          type: "bold",
+          children: parseInlineTokens(input.slice(i + 2, end)),
+        });
+        i = end + 2;
+        continue;
+      }
+    }
+
+    // Strikethrough: ~~...~~
+    if (input[i] === "~" && input[i + 1] === "~") {
+      const end = input.indexOf("~~", i + 2);
+      if (end > i + 2) {
+        flushPlain();
+        tokens.push({
+          type: "strike",
+          children: parseInlineTokens(input.slice(i + 2, end)),
+        });
+        i = end + 2;
+        continue;
+      }
+    }
+
+    // Italic: *...*
+    if (input[i] === "*" && input[i + 1] !== "*") {
+      const end = input.indexOf("*", i + 1);
+      if (end > i + 1) {
+        flushPlain();
+        tokens.push({
+          type: "italic",
+          children: parseInlineTokens(input.slice(i + 1, end)),
+        });
+        i = end + 1;
+        continue;
+      }
+    }
+
+    plain += input[i++];
+  }
+
+  flushPlain();
+  return tokens;
+}
+
+export function parseMarkdownBlocks(markdown: string): MarkdownBlock[] {
+  const lines = markdown.replace(/\r\n/g, "\n").split("\n");
+  const blocks: MarkdownBlock[] = [];
+  let i = 0;
+
+  while (i < lines.length) {
+    const line = lines[i];
+    const trimmed = line.trim();
+
+    if (!trimmed) {
+      i++;
+      continue;
+    }
+
+    // Fenced code block
+    const fence = trimmed.match(/^```(.*)$/);
+    if (fence) {
+      const lang = fence[1].trim();
+      const codeLines: string[] = [];
+      i++;
+      while (i < lines.length && !lines[i].trim().startsWith("```")) {
+        codeLines.push(lines[i]);
+        i++;
+      }
+      if (i < lines.length) i++; // skip closing fence
+      blocks.push({ type: "code", lang, code: codeLines.join("\n") });
+      continue;
+    }
+
+    // Horizontal rule
+    if (/^(-{3,}|\*{3,}|_{3,})$/.test(trimmed)) {
+      blocks.push({ type: "hr" });
+      i++;
+      continue;
+    }
+
+    // Heading (# .. ####)
+    const heading = line.match(/^(#{1,4})\s+(.+)$/);
+    if (heading) {
+      blocks.push({
+        type: "heading",
+        level: heading[1].length as 1 | 2 | 3 | 4,
+        text: heading[2].trim(),
+      });
+      i++;
+      continue;
+    }
+
+    // Blockquote
+    if (/^\s*>\s?/.test(line)) {
+      const quoteLines: string[] = [];
+      while (i < lines.length && /^\s*>\s?/.test(lines[i])) {
+        quoteLines.push(lines[i].replace(/^\s*>\s?/, ""));
+        i++;
+      }
+      blocks.push({ type: "quote", lines: quoteLines });
+      continue;
+    }
+
+    // Unordered or checklist list
+    if (/^\s*[-*]\s+/.test(line)) {
+      const items: Array<{ text: string; checked?: boolean; lineIndex: number }> = [];
+      while (i < lines.length && /^\s*[-*]\s+/.test(lines[i])) {
+        const taskMatch = lines[i].match(/^\s*[-*]\s+\[([ xX])\]\s*(.*)$/);
+        if (taskMatch) {
+          items.push({
+            checked: taskMatch[1].toLowerCase() === "x",
+            text: taskMatch[2],
+            lineIndex: i,
+          });
+        } else {
+          items.push({
+            text: lines[i].replace(/^\s*[-*]\s+/, ""),
+            lineIndex: i,
+          });
+        }
+        i++;
+      }
+      blocks.push({ type: "list", ordered: false, items });
+      continue;
+    }
+
+    // Ordered list
+    if (/^\s*\d+\.\s+/.test(line)) {
+      const items: Array<{ text: string; lineIndex: number }> = [];
+      while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) {
+        items.push({
+          text: lines[i].replace(/^\s*\d+\.\s+/, ""),
+          lineIndex: i,
+        });
+        i++;
+      }
+      blocks.push({ type: "list", ordered: true, items });
+      continue;
+    }
+
+    // Paragraph (consume contiguous plain lines)
+    const paraLines: string[] = [];
+    while (
+      i < lines.length &&
+      lines[i].trim() &&
+      !/^```/.test(lines[i].trim()) &&
+      !/^(-{3,}|\*{3,}|_{3,})$/.test(lines[i].trim()) &&
+      !/^#{1,4}\s+/.test(lines[i]) &&
+      !/^\s*>\s?/.test(lines[i]) &&
+      !/^\s*[-*]\s+/.test(lines[i]) &&
+      !/^\s*\d+\.\s+/.test(lines[i])
+    ) {
+      paraLines.push(lines[i]);
+      i++;
+    }
+    blocks.push({ type: "paragraph", text: paraLines.join("\n") });
+  }
+
+  return blocks;
+}
+
+export function countWords(text: string): number {
+  const trimmed = text.trim();
+  if (!trimmed) return 0;
+  return trimmed.split(/\s+/).length;
+}

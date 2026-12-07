@@ -22,7 +22,6 @@ export const AUTOMERGE_WASM_CDN_URLS: readonly string[] = [
   `https://unpkg.com/@automerge/automerge@${AUTOMERGE_WASM_VERSION}/dist/automerge.wasm`,
 ];
 
-const GENESIS_ACTOR_ID = "00000000000000000000000000000000";
 const SYNC_CHANNEL_NAME = "am-sync";
 const OP_SYNC = 0x01;
 const OP_HELLO = 0x02;
@@ -446,16 +445,17 @@ export function createCrdtService(opts: {
         ? createMemoryCrdtPersistence()
         : defaultPersistence;
 
-    // Deterministic actor-0 genesis commit so nested maps/lists share identical OpIds across all peers
-    let baseDoc = Automerge.init<T>({ actor: GENESIS_ACTOR_ID });
-    if (docOpts?.init) {
-      baseDoc = Automerge.change(
-        baseDoc,
-        { time: 0, message: "genesis" },
-        docOpts.init
-      );
+    // Load pre-serialized initial document bytes (official Automerge Cookbook pattern)
+    // so offline peers share identical root ancestry while each gets a fresh auto-generated actor ID
+    let doc: Automerge.Doc<T>;
+    if (docOpts?.genesisBytes && docOpts.genesisBytes.byteLength > 0) {
+      doc = Automerge.load<T>(docOpts.genesisBytes);
+    } else {
+      doc = Automerge.init<T>();
+      if (docOpts?.init) {
+        doc = Automerge.change(doc, docOpts.init);
+      }
     }
-    let doc: Automerge.Doc<T> = Automerge.clone<T>(baseDoc);
 
     let persistedBytes = 0;
     let lastUpdatedAt: number | null = null;
