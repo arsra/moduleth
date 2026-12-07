@@ -78,17 +78,23 @@ function renderParagraphLines(text: string): ComponentChildren {
 function MarkdownPreview({
   content,
   readOnly,
+  showEditor,
   onToggleTask,
 }: {
   content: string;
   readOnly: boolean;
+  showEditor: boolean;
   onToggleTask: (lineIndex: number) => void;
 }) {
   const blocks = parseMarkdownBlocks(content);
   if (blocks.length === 0) {
     return (
       <div style={{ color: "var(--muted)", fontSize: "0.86rem", fontStyle: "italic" }}>
-        Nothing written yet. Start typing Markdown on the left or use the toolbar above.
+        {readOnly
+          ? "No content published in this document yet."
+          : showEditor
+          ? "Nothing written yet. Start typing Markdown on the left or use the toolbar above."
+          : "Nothing written yet. Switch to Edit or Split mode to start writing."}
       </div>
     );
   }
@@ -98,11 +104,13 @@ function MarkdownPreview({
       {blocks.map((block, idx) => {
         switch (block.type) {
           case "heading": {
-            const sizes: Record<1 | 2 | 3 | 4, string> = {
+            const sizes: Record<1 | 2 | 3 | 4 | 5 | 6, string> = {
               1: "1.45rem",
               2: "1.2rem",
               3: "1.02rem",
               4: "0.94rem",
+              5: "0.88rem",
+              6: "0.83rem",
             };
             const style = {
               margin: idx === 0 ? "0 0 0.15rem" : "0.35rem 0 0.1rem",
@@ -117,7 +125,9 @@ function MarkdownPreview({
             if (block.level === 1) return <h1 key={idx} style={style}>{kids}</h1>;
             if (block.level === 2) return <h2 key={idx} style={style}>{kids}</h2>;
             if (block.level === 3) return <h3 key={idx} style={style}>{kids}</h3>;
-            return <h4 key={idx} style={style}>{kids}</h4>;
+            if (block.level === 4) return <h4 key={idx} style={style}>{kids}</h4>;
+            if (block.level === 5) return <h5 key={idx} style={style}>{kids}</h5>;
+            return <h6 key={idx} style={style}>{kids}</h6>;
           }
           case "hr":
             return (
@@ -245,6 +255,27 @@ const TOOLBAR_ITEMS: ReadonlyArray<{
   { action: "hr", label: "—", title: "Divider" },
 ];
 
+function syncTextareaSelection(
+  el: HTMLTextAreaElement | null,
+  nextVal: string,
+  start: number,
+  end: number,
+  shouldFocus = false
+) {
+  if (!el) return;
+  const prevScroll = el.scrollTop;
+  if (el.value !== nextVal) {
+    el.value = nextVal;
+  }
+  if (shouldFocus && document.activeElement !== el) {
+    el.focus();
+  }
+  if (shouldFocus || document.activeElement === el) {
+    el.setSelectionRange(start, end);
+  }
+  el.scrollTop = prevScroll;
+}
+
 function DocsView({
   ctx,
   handle,
@@ -287,31 +318,22 @@ function DocsView({
       const nextTitle = readDocText(doc, "title");
       const nextContent = readDocText(doc, "content");
       const prevContent = contentRef.current;
+      contentRef.current = nextContent;
 
       const ta = textareaRef.current;
-      let remapped: { start: number; end: number } | null = null;
       if (meta.source === "remote" && ta && document.activeElement === ta) {
-        remapped = remapCursorAfterRemoteDiff(
+        const remapped = remapCursorAfterRemoteDiff(
           prevContent,
           nextContent,
           ta.selectionStart,
           ta.selectionEnd
         );
+        syncTextareaSelection(ta, nextContent, remapped.start, remapped.end);
       }
 
       setTitle(nextTitle);
       setContent(nextContent);
       setLastEditor(typeof doc.lastEditor === "string" ? doc.lastEditor : "");
-
-      if (remapped) {
-        const target = remapped;
-        requestAnimationFrame(() => {
-          const el = textareaRef.current;
-          if (el && document.activeElement === el) {
-            el.setSelectionRange(target.start, target.end);
-          }
-        });
-      }
     });
     const unsubTransport = transport?.onStatusChange(setTransportStatus);
     return () => {
@@ -322,6 +344,9 @@ function DocsView({
 
   function commitField(field: "title" | "content", nextVal: string) {
     if (readOnly) return;
+    if (field === "content") {
+      contentRef.current = nextVal;
+    }
     const editor = ctx.identity.getDisplayName();
     handle.change((draft) => {
       spliceDocField(draft, field, nextVal, editor);
@@ -341,14 +366,20 @@ function DocsView({
       action
     );
     commitField("content", nextText);
-    if (mode === "preview") setMode("split");
-    requestAnimationFrame(() => {
-      const el = textareaRef.current;
-      if (el) {
-        el.focus();
-        el.setSelectionRange(nextStart, nextEnd);
-      }
-    });
+    if (mode === "preview") {
+      setMode("split");
+      requestAnimationFrame(() => {
+        syncTextareaSelection(
+          textareaRef.current,
+          nextText,
+          nextStart,
+          nextEnd,
+          true
+        );
+      });
+    } else {
+      syncTextareaSelection(ta, nextText, nextStart, nextEnd, true);
+    }
   }
 
   function handleKeyDown(e: KeyboardEvent) {
@@ -372,9 +403,7 @@ function DocsView({
       const cur = contentRef.current;
       const next = cur.slice(0, start) + "  " + cur.slice(end);
       commitField("content", next);
-      requestAnimationFrame(() => {
-        ta.setSelectionRange(start + 2, start + 2);
-      });
+      syncTextareaSelection(ta, next, start + 2, start + 2);
     }
   }
 
@@ -522,22 +551,22 @@ function DocsView({
         </div>
       </div>
 
-      {/* Formatting Toolbar */}
-      {showEditor && (
-        <div
-          style={{
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "space-between",
-            gap: "0.35rem",
-            padding: "0.4rem 0.9rem",
-            borderBottom: "1px solid var(--border)",
-            background: "rgba(19, 23, 34, 0.72)",
-            flexWrap: "wrap",
-          }}
-        >
-          <div style={{ display: "flex", gap: "0.28rem", flexWrap: "wrap" }}>
-            {TOOLBAR_ITEMS.map((item) => (
+      {/* Formatting Toolbar & Sync Status Bar */}
+      <div
+        style={{
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "space-between",
+          gap: "0.35rem",
+          padding: "0.4rem 0.9rem",
+          borderBottom: "1px solid var(--border)",
+          background: "rgba(19, 23, 34, 0.72)",
+          flexWrap: "wrap",
+        }}
+      >
+        <div style={{ display: "flex", gap: "0.28rem", flexWrap: "wrap" }}>
+          {showEditor ? (
+            TOOLBAR_ITEMS.map((item) => (
               <button
                 key={item.action}
                 type="button"
@@ -555,40 +584,44 @@ function DocsView({
               >
                 {item.label}
               </button>
-            ))}
-          </div>
+            ))
+          ) : (
+            <span style={{ fontSize: "0.72rem", color: "var(--muted)" }}>
+              {readOnly ? "Read-only preview" : "Markdown preview"}
+            </span>
+          )}
+        </div>
 
-          <div
+        <div
+          style={{
+            display: "flex",
+            alignItems: "center",
+            gap: "0.6rem",
+            fontSize: "0.72rem",
+            color: "var(--muted)",
+          }}
+        >
+          <span>
+            {words} {words === 1 ? "word" : "words"}
+          </span>
+          {lastEditor && <span>Last edit: {lastEditor}</span>}
+          <span
             style={{
-              display: "flex",
-              alignItems: "center",
-              gap: "0.6rem",
-              fontSize: "0.72rem",
-              color: "var(--muted)",
+              color: isGated
+                ? "var(--muted)"
+                : peerCount > 0
+                ? "#4ade80"
+                : "#9ec0ff",
             }}
           >
-            <span>
-              {words} {words === 1 ? "word" : "words"}
-            </span>
-            {lastEditor && <span>Last edit: {lastEditor}</span>}
-            <span
-              style={{
-                color: isGated
-                  ? "var(--muted)"
-                  : peerCount > 0
-                  ? "#4ade80"
-                  : "#9ec0ff",
-              }}
-            >
-              {isGated
-                ? "Offline (local IndexedDB)"
-                : peerCount > 0
-                ? `CRDT live · ${peerCount} ${peerCount === 1 ? "peer" : "peers"}`
-                : "CRDT ready · 0 peers"}
-            </span>
-          </div>
+            {isGated
+              ? "Offline (local IndexedDB)"
+              : peerCount > 0
+              ? `CRDT live · ${peerCount} ${peerCount === 1 ? "peer" : "peers"}`
+              : "CRDT ready · 0 peers"}
+          </span>
         </div>
-      )}
+      </div>
 
       {/* Editor & Preview Panes */}
       <div
@@ -650,6 +683,7 @@ function DocsView({
               <MarkdownPreview
                 content={content}
                 readOnly={readOnly}
+                showEditor={showEditor}
                 onToggleTask={handleToggleTask}
               />
             </div>

@@ -445,29 +445,36 @@ export function createCrdtService(opts: {
         ? createMemoryCrdtPersistence()
         : defaultPersistence;
 
-    // Load pre-serialized initial document bytes (official Automerge Cookbook pattern)
-    // so offline peers share identical root ancestry while each gets a fresh auto-generated actor ID
-    let doc: Automerge.Doc<T>;
-    if (docOpts?.genesisBytes && docOpts.genesisBytes.byteLength > 0) {
-      doc = Automerge.load<T>(docOpts.genesisBytes);
-    } else {
-      doc = Automerge.init<T>();
-      if (docOpts?.init) {
-        doc = Automerge.change(doc, docOpts.init);
-      }
-    }
-
     let persistedBytes = 0;
     let lastUpdatedAt: number | null = null;
+    let loadedSnapshot: Automerge.Doc<T> | null = null;
     const savedBytes = await docPersistence.load(docId);
     if (savedBytes && savedBytes.byteLength > 0) {
       try {
-        const loaded = Automerge.load<T>(savedBytes);
-        doc = Automerge.merge(doc, loaded);
+        loadedSnapshot = Automerge.load<T>(savedBytes);
         persistedBytes = savedBytes.byteLength;
         lastUpdatedAt = Date.now();
       } catch (err) {
         console.warn(`[automerge:${docId}] Ignored invalid snapshot:`, err);
+      }
+    }
+
+    // Load pre-serialized initial document bytes (official Automerge Cookbook pattern)
+    // so offline peers share identical root ancestry while each gets a fresh auto-generated actor ID.
+    // When using the `init` fallback without `genesisBytes`, only run `init` if no snapshot exists
+    // so reloading from IndexedDB never races a fresh random-actor root commit against saved state.
+    let doc: Automerge.Doc<T>;
+    if (docOpts?.genesisBytes && docOpts.genesisBytes.byteLength > 0) {
+      const genesisDoc = Automerge.load<T>(docOpts.genesisBytes);
+      doc = loadedSnapshot
+        ? Automerge.merge(genesisDoc, loadedSnapshot)
+        : genesisDoc;
+    } else if (loadedSnapshot) {
+      doc = loadedSnapshot;
+    } else {
+      doc = Automerge.init<T>();
+      if (docOpts?.init) {
+        doc = Automerge.change(doc, docOpts.init);
       }
     }
 

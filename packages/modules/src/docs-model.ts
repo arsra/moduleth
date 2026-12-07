@@ -56,9 +56,17 @@ export interface TextSpliceOp {
   insertText: string;
 }
 
+function isHighSurrogate(code: number): boolean {
+  return code >= 0xd800 && code <= 0xdbff;
+}
+
+function isLowSurrogate(code: number): boolean {
+  return code >= 0xdc00 && code <= 0xdfff;
+}
+
 /**
- * Computes a minimal single-range splice transforming `prev` into `next`
- * by trimming their common prefix and suffix.
+ * Computes a minimal single-range UTF-16 splice transforming `prev` into `next`
+ * by trimming their common prefix and suffix without splitting surrogate pairs.
  */
 export function computeTextSplice(prev: string, next: string): TextSpliceOp | null {
   if (prev === next) return null;
@@ -67,6 +75,14 @@ export function computeTextSplice(prev: string, next: string): TextSpliceOp | nu
   const minLen = Math.min(prev.length, next.length);
   while (start < minLen && prev.charCodeAt(start) === next.charCodeAt(start)) {
     start++;
+  }
+  if (
+    start > 0 &&
+    isHighSurrogate(prev.charCodeAt(start - 1)) &&
+    (isLowSurrogate(prev.charCodeAt(start)) ||
+      isLowSurrogate(next.charCodeAt(start)))
+  ) {
+    start--;
   }
 
   let prevEnd = prev.length;
@@ -78,6 +94,15 @@ export function computeTextSplice(prev: string, next: string): TextSpliceOp | nu
   ) {
     prevEnd--;
     nextEnd--;
+  }
+  if (
+    prevEnd < prev.length &&
+    isLowSurrogate(prev.charCodeAt(prevEnd)) &&
+    ((prevEnd > 0 && isHighSurrogate(prev.charCodeAt(prevEnd - 1))) ||
+      (nextEnd > 0 && isHighSurrogate(next.charCodeAt(nextEnd - 1))))
+  ) {
+    prevEnd++;
+    nextEnd++;
   }
 
   return {
@@ -213,7 +238,16 @@ export function applyToolbarAction(
     const rawLineEnd = text.indexOf("\n", end);
     const lineEnd = rawLineEnd === -1 ? text.length : rawLineEnd;
     const block = text.slice(lineStart, lineEnd);
-    const lines = (block || fallback).split("\n");
+    if (!block) {
+      const updated = `${prefix}${fallback}`;
+      const nextText = text.slice(0, lineStart) + updated + text.slice(lineEnd);
+      return {
+        nextText,
+        nextStart: lineStart + prefix.length,
+        nextEnd: lineStart + updated.length,
+      };
+    }
+    const lines = block.split("\n");
     const updated = lines
       .map((line, idx) => {
         const p = prefix === "1. " ? `${idx + 1}. ` : prefix;
@@ -286,15 +320,18 @@ export function applyToolbarAction(
 export function toggleChecklistLine(text: string, lineIndex: number): string {
   const lines = text.split("\n");
   if (lineIndex < 0 || lineIndex >= lines.length) return text;
-  const line = lines[lineIndex];
-  const unchecked = line.match(/^(\s*[-*]\s+)\[ \](\s+.*)?$/);
+  const rawLine = lines[lineIndex];
+  const hasCr = rawLine.endsWith("\r");
+  const line = hasCr ? rawLine.slice(0, -1) : rawLine;
+  const cr = hasCr ? "\r" : "";
+  const unchecked = line.match(/^(\s*[-*]\s+)\[ \](\s*.*)$/);
   if (unchecked) {
-    lines[lineIndex] = `${unchecked[1]}[x]${unchecked[2] || ""}`;
+    lines[lineIndex] = `${unchecked[1]}[x]${unchecked[2]}${cr}`;
     return lines.join("\n");
   }
-  const checked = line.match(/^(\s*[-*]\s+)\[[xX]\](\s+.*)?$/);
+  const checked = line.match(/^(\s*[-*]\s+)\[[xX]\](\s*.*)$/);
   if (checked) {
-    lines[lineIndex] = `${checked[1]}[ ]${checked[2] || ""}`;
+    lines[lineIndex] = `${checked[1]}[ ]${checked[2]}${cr}`;
     return lines.join("\n");
   }
   return text;
@@ -313,7 +350,7 @@ export type InlineToken =
   | { type: "link"; label: string; href: string };
 
 export type MarkdownBlock =
-  | { type: "heading"; level: 1 | 2 | 3 | 4; text: string }
+  | { type: "heading"; level: 1 | 2 | 3 | 4 | 5 | 6; text: string }
   | { type: "code"; lang: string; code: string }
   | { type: "quote"; lines: string[] }
   | { type: "hr" }
@@ -327,7 +364,7 @@ export type MarkdownBlock =
 export function sanitizeMarkdownUrl(raw: string): string | null {
   const trimmed = raw.trim();
   if (!trimmed) return null;
-  if (/^(https?:|mailto:)/i.test(trimmed)) {
+  if (/^(https?:\/\/|mailto:)/i.test(trimmed)) {
     return trimmed;
   }
   return null;
@@ -404,9 +441,26 @@ export function parseInlineTokens(input: string): InlineToken[] {
       }
     }
 
-    // Italic: *...*
-    if (input[i] === "*" && input[i + 1] !== "*") {
-      const end = input.indexOf("*", i + 1);
+    // Italic: *...* (disallow leading/trailing space so "5 * 3 and **bold**" stays plain)
+    if (input[i] === "*" && input[i + 1] !== "*" && input[i + 1] !== " ") {
+      let searchFrom = i + 1;
+      let end = -1;
+      while (searchFrom < input.length) {
+        const candidate = input.indexOf("*", searchFrom);
+        if (candidate === -1) break;
+        if (input[candidate + 1] === "*") {
+          const boldClose = input.indexOf("**", candidate + 2);
+          if (boldClose !== -1) {
+            searchFrom = boldClose + 2;
+            continue;
+          }
+        }
+        if (input[candidate - 1] !== " ") {
+          end = candidate;
+          break;
+        }
+        searchFrom = candidate + 1;
+      }
       if (end > i + 1) {
         flushPlain();
         tokens.push({
@@ -461,12 +515,12 @@ export function parseMarkdownBlocks(markdown: string): MarkdownBlock[] {
       continue;
     }
 
-    // Heading (# .. ####)
-    const heading = line.match(/^(#{1,4})\s+(.+)$/);
+    // Heading (# .. ######)
+    const heading = line.match(/^(#{1,6})\s+(.+)$/);
     if (heading) {
       blocks.push({
         type: "heading",
-        level: heading[1].length as 1 | 2 | 3 | 4,
+        level: heading[1].length as 1 | 2 | 3 | 4 | 5 | 6,
         text: heading[2].trim(),
       });
       i++;
@@ -528,7 +582,7 @@ export function parseMarkdownBlocks(markdown: string): MarkdownBlock[] {
       lines[i].trim() &&
       !/^```/.test(lines[i].trim()) &&
       !/^(-{3,}|\*{3,}|_{3,})$/.test(lines[i].trim()) &&
-      !/^#{1,4}\s+/.test(lines[i]) &&
+      !/^#{1,6}\s+/.test(lines[i]) &&
       !/^\s*>\s?/.test(lines[i]) &&
       !/^\s*[-*]\s+/.test(lines[i]) &&
       !/^\s*\d+\.\s+/.test(lines[i])

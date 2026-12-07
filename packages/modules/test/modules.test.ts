@@ -1542,7 +1542,19 @@ assert.deepEqual(computeTextSplice("hello brave world", "hello world"), {
 });
 assert.equal(computeTextSplice("same", "same"), null);
 
-// Cursor remapping when remote peer inserts/deletes before vs after caret
+// Surrogate-pair safety when two emojis share a high (0xD83D) or low (0xDF00) surrogate
+assert.deepEqual(computeTextSplice("😀", "😁"), {
+  index: 0,
+  deleteCount: 2,
+  insertText: "😁",
+});
+assert.deepEqual(computeTextSplice("🌀", "🜀"), {
+  index: 0,
+  deleteCount: 2,
+  insertText: "🜀",
+});
+
+// Cursor remapping when remote peer inserts/deletes before vs after caret (including emoji)
 assert.deepEqual(
   remapCursorAfterRemoteDiff("hello world", "PREFIX hello world", 6, 11),
   { start: 13, end: 18 }
@@ -1551,8 +1563,12 @@ assert.deepEqual(
   remapCursorAfterRemoteDiff("hello world", "hello world SUFFIX", 0, 5),
   { start: 0, end: 5 }
 );
+assert.deepEqual(
+  remapCursorAfterRemoteDiff("A🚀B", "A🛸B", 3, 4),
+  { start: 3, end: 4 }
+);
 
-// Toolbar formatting & checklist toggle
+// Toolbar formatting (including empty-line placeholder selection) & checklist toggle (including CRLF)
 {
   const bolded = applyToolbarAction("hello world", 6, 11, "bold");
   assert.equal(bolded.nextText, "hello **world**");
@@ -1562,15 +1578,37 @@ assert.deepEqual(
   const heading = applyToolbarAction("Title\nBody", 0, 5, "h1");
   assert.equal(heading.nextText, "# Title\nBody");
 
+  const emptyH1 = applyToolbarAction("", 0, 0, "h1");
+  assert.equal(emptyH1.nextText, "# Heading");
+  assert.equal(
+    emptyH1.nextText.slice(emptyH1.nextStart, emptyH1.nextEnd),
+    "Heading"
+  );
+
+  const emptyTask = applyToolbarAction("", 0, 0, "checklist");
+  assert.equal(emptyTask.nextText, "- [ ] Task item");
+  assert.equal(
+    emptyTask.nextText.slice(emptyTask.nextStart, emptyTask.nextEnd),
+    "Task item"
+  );
+
   const toggled1 = toggleChecklistLine("- [ ] Ship docs\n- [x] Ship board", 0);
   assert.equal(toggled1, "- [x] Ship docs\n- [x] Ship board");
   const toggled2 = toggleChecklistLine(toggled1, 1);
   assert.equal(toggled2, "- [x] Ship docs\n- [ ] Ship board");
+
+  const crlfToggled = toggleChecklistLine("- [ ] CRLF item\r\n- [ ]NoSpace\r\n", 0);
+  assert.equal(crlfToggled, "- [x] CRLF item\r\n- [ ]NoSpace\r\n");
+  assert.equal(
+    toggleChecklistLine(crlfToggled, 1),
+    "- [x] CRLF item\r\n- [x]NoSpace\r\n"
+  );
 }
 
-// Safe zero-dep Markdown parser + URL scheme sanitization (blocks javascript:/data:)
+// Safe zero-dep Markdown parser + URL scheme sanitization (blocks javascript:/data:/malformed http:)
 assert.equal(sanitizeMarkdownUrl("https://ethereum.org"), "https://ethereum.org");
 assert.equal(sanitizeMarkdownUrl("mailto:hi@example.com"), "mailto:hi@example.com");
+assert.equal(sanitizeMarkdownUrl("https:relative-trick"), null);
 assert.equal(sanitizeMarkdownUrl("javascript:alert(1)"), null);
 assert.equal(sanitizeMarkdownUrl("data:text/html,<script>alert(1)</script>"), null);
 
@@ -1590,8 +1628,24 @@ assert.equal(sanitizeMarkdownUrl("data:text/html,<script>alert(1)</script>"), nu
     false
   );
 
+  // Space-surrounded `*` operator must not swallow subsequent `**bold**`
+  const mathInline = parseInlineTokens("5 * 3 and **bold**");
+  assert.equal(mathInline.some((t) => t.type === "italic"), false);
+  assert.equal(mathInline.some((t) => t.type === "bold"), true);
+
+  // Nested `**bold**` inside `*italic*`
+  const nestedInline = parseInlineTokens("*outer **inner** end*");
+  assert.equal(nestedInline.length, 1);
+  assert.equal(nestedInline[0].type, "italic");
+  if (nestedInline[0].type === "italic") {
+    assert.equal(
+      nestedInline[0].children.some((c) => c.type === "bold"),
+      true
+    );
+  }
+
   const blocks = parseMarkdownBlocks(
-    "# Roadmap\n\n- [ ] Task A\n- [x] Task B\n\n> Quoted line\n\n```ts\nconst x = 1;\n```\n\n---"
+    "# Roadmap\n\n- [ ] Task A\n- [x] Task B\n\n> Quoted line\n\n```ts\nconst x = 1;\n```\n\n---\n\n###### Deep Heading"
   );
   assert.equal(blocks[0].type, "heading");
   assert.equal(blocks[1].type, "list");
@@ -1603,7 +1657,60 @@ assert.equal(sanitizeMarkdownUrl("data:text/html,<script>alert(1)</script>"), nu
   assert.equal(blocks[2].type, "quote");
   assert.equal(blocks[3].type, "code");
   assert.equal(blocks[4].type, "hr");
+  assert.deepEqual(blocks[5], {
+    type: "heading",
+    level: 6,
+    text: "Deep Heading",
+  });
   assert.equal(countWords("one two\nthree"), 3);
+}
+
+// Verify `openDocument` fallback `init` (without genesisBytes) never overwrites persisted snapshots across reloads
+{
+  const fallbackPersistence = createMemoryCrdtPersistence();
+  const fallbackHub = createInMemoryMesh("moduleth:31337:fallback-init");
+
+  const svcInitial = createCrdtService({
+    transport: fallbackHub.connectPeer("fb-0", { startOnline: false }),
+    persistence: fallbackPersistence,
+    wasmInput: wasmBytes,
+  });
+  const docInitial = await svcInitial.openDocument<{ items: Record<string, string> }>(
+    "custom-fallback",
+    {
+      init(draft) {
+        draft.items = {};
+      },
+    }
+  );
+  docInitial.change((draft) => {
+    draft.items["k1"] = "persisted-value";
+  });
+  await docInitial.flushPersistence();
+  svcInitial.destroy();
+
+  // Reload 12 times with fresh random actor IDs to guarantee zero LWW root-key overwrites
+  for (let attempt = 1; attempt <= 12; attempt++) {
+    const svcReload = createCrdtService({
+      transport: fallbackHub.connectPeer(`fb-${attempt}`, { startOnline: false }),
+      persistence: fallbackPersistence,
+      wasmInput: wasmBytes,
+    });
+    const docReload = await svcReload.openDocument<{ items: Record<string, string> }>(
+      "custom-fallback",
+      {
+        init(draft) {
+          draft.items = {};
+        },
+      }
+    );
+    assert.equal(
+      docReload.getDoc().items?.["k1"],
+      "persisted-value",
+      `Fallback init reload #${attempt} wiped persisted snapshot`
+    );
+    svcReload.destroy();
+  }
 }
 
 // Live two-peer Automerge WASM CRDT character-level splice convergence

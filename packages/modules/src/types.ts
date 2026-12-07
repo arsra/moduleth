@@ -101,9 +101,14 @@ export interface CrdtDocSyncStatus {
 export interface OpenCrdtDocumentOptions<
   T extends Record<string, unknown> = Record<string, unknown>,
 > {
-  /** Pre-serialized initial Automerge document bytes (Automerge Cookbook shared-ancestry pattern) */
+  /**
+   * Pre-serialized initial Automerge document bytes (Automerge Cookbook shared-ancestry pattern).
+   * Required whenever offline peers collaborate on nested maps, lists, or `Automerge.Text`.
+   */
   genesisBytes?: Uint8Array;
-  /** Optional fallback initializer when `genesisBytes` is not supplied */
+  /**
+   * Optional single-peer fallback initializer run only when no persisted snapshot or `genesisBytes` exists.
+   */
   init?: (draft: T) => void;
   persistence?: "indexeddb" | "memory";
 }

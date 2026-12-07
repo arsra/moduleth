@@ -810,6 +810,12 @@ export async function deployModulethSuite(
       assets: [
         preactAsset,
         {
+          routePath: "vendor/automerge@2.js",
+          pointers: ptrs("vendor/automerge-js"),
+          contentType: "application/javascript",
+          gzipped: true,
+        },
+        {
           routePath: "modules/official/docs@1.js",
           pointers: ptrs("official/docs"),
           contentType: "application/javascript",
@@ -818,6 +824,7 @@ export async function deployModulethSuite(
       ],
       imports: [
         ...preactImports,
+        { specifier: "@automerge/automerge/slim", routePath: "vendor/automerge@2.js" },
         { specifier: "@moduleth/docs", routePath: "modules/official/docs@1.js" },
       ],
     });
