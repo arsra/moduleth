@@ -23,7 +23,7 @@ function writeGzipAndLog(label: string, outPath: string) {
   );
 }
 
-// 1a. Build shared vendor `trystero/nostr` ESM chunk for EthFS deduplication
+// 1a. Build shared vendor `trystero/nostr` ESM chunk for SSTORE2 deduplication
 const trysteroVendorEntry = resolve(distDir, "_trystero-nostr-entry.js");
 writeFileSync(trysteroVendorEntry, `export * from "trystero";\n`);
 
@@ -38,7 +38,7 @@ await build({
 });
 writeGzipAndLog("trystero-nostr.js", trysteroVendorOut);
 
-// 1b. Build shared vendor `@automerge/automerge/slim` ESM + standalone `.wasm.gz` for EthFS deduplication
+// 1b. Build shared vendor `@automerge/automerge/slim` ESM + standalone `.wasm.gz` for SSTORE2 deduplication
 const automergeVendorEntry = resolve(distDir, "_automerge-slim-entry.js");
 writeFileSync(
   automergeVendorEntry,
@@ -106,7 +106,7 @@ for (const mod of entries) {
   writeGzipAndLog(`${mod.name}.js`, outPath);
 }
 
-// 3. Copy plain UTF-8 JSON module manifests to dist/ for EthFS upload
+// 3. Copy plain UTF-8 JSON module manifests to dist/ for SSTORE2 upload
 for (const manifestFile of [
   "trystero.manifest.json",
   "chat.manifest.json",

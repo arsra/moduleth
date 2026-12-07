@@ -183,7 +183,7 @@ export async function bootKernel(): Promise<void> {
     overlay.className = "mth-drawer-bg";
     const panel = document.createElement("aside");
     panel.className = "mth-drawer";
-    panel.innerHTML = `<div class="mth-empty">Loading Owner Module from EthFS…</div>`;
+    panel.innerHTML = `<div class="mth-empty">Loading Owner Module from SSTORE2…</div>`;
     overlay.appendChild(panel);
     const close = () => {
       if (drawerCleanup) drawerCleanup();
@@ -339,7 +339,7 @@ export async function bootKernel(): Promise<void> {
     })
   );
 
-  // 2. Register lazy UI "tab" modules (fetched from EthFS on tab activation)
+  // 2. Register lazy UI "tab" modules (fetched from SSTORE2 chunks on tab activation)
   const tabEntries = boot.modules.filter((m) => m.kind === "tab" && m.entry);
   if (tabEntries.length === 0) {
     tabBar.style.display = "none";

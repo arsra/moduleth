@@ -13,11 +13,11 @@ Read [ARCHITECTURE.md](./ARCHITECTURE.md) first for the protocol specification, 
 - **Conventional Commits:** Use concise, scoped subjects (e.g., `feat(contracts): ...`, `fix(core): ...`, `feat(modules): ...`).
 - **Pre-PR Verification Gate:** Every PR must pass all checks before opening or merging:
   ```bash
-  pnpm build                          # Build ESM/Preact EthFS .js + .js.gz bundles & typecheck
+  pnpm build                          # Build ESM/Preact SSTORE2 .js + .js.gz bundles & typecheck
   pnpm test:contracts                 # Foundry unit test suite
   pnpm size:contracts                 # Enforce EIP-170 (<24,576 B runtime) & EIP-3860 (<49,152 B initcode)
   pnpm -r --filter './packages/*' test # Package unit tests + tsc --noEmit
-  pnpm verify:spine                   # Full E2E Anvil + EthFS + Subdomain/Path Gateway + CSP + ERC-8244 check
+  pnpm verify:spine                   # Full E2E Anvil + SSTORE2 + Subdomain/Path Gateway + CSP + ERC-8244 check
   ```
 - **Review & Merge:** While the repo is local-only (no remote configured), leave feature branches ready for review or merge into `main` via `git merge --no-ff <branch>` once approved; once a GitHub remote is configured, open PRs via `gh pr create` targeting `main`.
 
@@ -32,7 +32,7 @@ Read [ARCHITECTURE.md](./ARCHITECTURE.md) first for the protocol specification, 
   - `ModulethFactory.sol` — Template catalog, deterministic `CREATE2` EIP-1167 app spawner (`freezeOnCreate`, `predictAppAddress`), and Launchpad server.
   - `utils/SSTORE2ChunkReader.sol` — Validates `0x00`-prefixed SSTORE2 chunks and concatenates `address[] pointers` via `extcodecopy`.
   - `extensions/` — Isolated `IModuleExtension` contracts (`BoardExtension.sol`); never use `delegatecall` for third-party modules.
-- `packages/ethfs-utils/` — SSTORE2 24,575-byte chunker, `CREATE2` pointer predictor, content-addressed uploader via Safe Singleton Factory (`0x914d7Fec6aaC8cd542e72Bca78B30650d45643d7`), and typed contract ABIs (`abis.ts`).
+- `packages/sstore2-utils/` — SSTORE2 24,575-byte chunker, `CREATE2` pointer predictor, content-addressed uploader via Safe Singleton Factory (`0x914d7Fec6aaC8cd542e72Bca78B30650d45643d7`), and typed contract ABIs (`abis.ts`).
 - `packages/core/` — Tiny (~5 KB gzipped) Host Kernel: UI slots (`tab`, `header`, `drawer`), capability service container, EIP-6963 wallet discovery, local WebCrypto guest session key, and zero-RPC EIP-712 wallet delegation.
 - `packages/modules/` — Official Preact/TS feature modules compiled to standalone ESM + `.gz` bundles for SSTORE2 chunks.
 - `packages/web-host/` — Companion HTTP gateway supporting per-app subdomain Same-Origin isolation (`<0xAddr>.<chainId>.<domain>`), path fallback (`/app/:chainId/:addr/`), `DEPLOY_MANIFEST` configuration, immutable caching, and standalone ERC-8244 `.html` export.
@@ -47,4 +47,4 @@ Read [ARCHITECTURE.md](./ARCHITECTURE.md) first for the protocol specification, 
 3. **Binary-Safe ERC-5219 Decoding:** `IERC5219.request()` declares `string memory body` per standard, but carries raw binary `gzip` (`0x1f8b08...`) and `.wasm` bytes. Off-chain readers (`packages/web-host`) **must** ABI-decode `body` as `bytes` (`Hex`), never UTF-8 `string`, or binary bytes will be corrupted with `U+FFFD`.
 4. **Standalone `rawAsset(string)` Selector Guard:** `ModulethRenderer.STANDALONE_LOADER_JS` calls `ModulethApp.rawAsset(string)` using selector `0xf494a84a`. Never alter `rawAsset(string)`'s signature without updating `STANDALONE_LOADER_JS` and the selector assertion in `contracts/test/Moduleth.t.sol`.
 5. **Capability-Derived CSP:** `ModulethRenderer` locks gateway `script-src` to exact on-chain `sha256-...` hashes (no `'unsafe-inline'`) and restricts `connect-src` to `'self'` unless an active module provides/requires `transport` (`wss:`/`https:`), `rpc`, or `network`. Any new module that makes external network calls or loads WASM (`wasm` / `crdt` or `application/wasm` asset) **must** declare the corresponding capability in `ModuleRegistry` or browser CSP will block it.
-6. **Keep `abis.ts` Synchronized:** Whenever external Solidity signatures change on `ModuleRegistry`, `ModulethApp`, or `ModulethFactory`, update `packages/ethfs-utils/src/abis.ts` in the same commit.
+6. **Keep `abis.ts` Synchronized:** Whenever external Solidity signatures change on `ModuleRegistry`, `ModulethApp`, or `ModulethFactory`, update `packages/sstore2-utils/src/abis.ts` in the same commit.

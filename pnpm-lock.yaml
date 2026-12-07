@@ -195,12 +195,6 @@ importers:
         specifier: ^0.24.2
         version: 0.24.2
 
-  packages/ethfs-utils:
-    dependencies:
-      viem:
-        specifier: ^2.21.54
-        version: 2.58.8(typescript@5.9.3)
-
   packages/modules:
     dependencies:
       '@automerge/automerge':
@@ -220,11 +214,17 @@ importers:
         specifier: ^0.24.2
         version: 0.24.2
 
+  packages/sstore2-utils:
+    dependencies:
+      viem:
+        specifier: ^2.21.54
+        version: 2.58.8(typescript@5.9.3)
+
   packages/web-host:
     dependencies:
-      '@moduleth/ethfs-utils':
+      '@moduleth/sstore2-utils':
         specifier: workspace:*
-        version: link:../ethfs-utils
+        version: link:../sstore2-utils
       viem:
         specifier: ^2.21.54
         version: 2.58.8(typescript@5.9.3)

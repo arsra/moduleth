@@ -19,7 +19,7 @@ import {
   moduleRegistryAbi,
   modulethAppAbi,
   modulethFactoryAbi,
-} from "../packages/ethfs-utils/src/index.ts";
+} from "../packages/sstore2-utils/src/index.ts";
 import {
   deriveExtensionCalldata,
   encodeRenounceAndFreeze,
@@ -292,7 +292,7 @@ try {
     assert.equal(subCore.statusCode, 200);
     assert.equal(subCore.body.toString("utf8"), rawCoreDisk.toString("utf8"));
 
-    // 4. Multi-chunk vendor & module gzipped EthFS streaming checks (trystero-nostr, trystero, chat, admin)
+    // 4. Multi-chunk vendor & module gzipped SSTORE2 streaming checks (trystero-nostr, trystero, chat, admin)
     const assetsToVerify = [
       {
         route: "vendor/trystero-nostr@1.js",
@@ -713,7 +713,7 @@ try {
     );
     assert.equal(wasmIdentitySub.body.equals(diskWasmRaw), true);
 
-    // Verify all Milestone 3 module manifests served from EthFS
+    // Verify all Milestone 3 module manifests served from SSTORE2 chunks
     for (const slug of ["automerge", "whiteboard", "rpc", "board"]) {
       const mRes = await fetch(
         `${baseUrl}/app/31337/${deployed.workspaceApp}/manifests/official/${slug}.json`
@@ -765,7 +765,7 @@ try {
     const decompressedWasm = new Uint8Array(decompressedWasmBuf);
     assert.equal(Buffer.from(decompressedWasm).equals(diskWasmRaw), true);
 
-    // 10. Live Automerge WASM CRDT sync using the exact WASM binary fetched & decompressed from EthFS rawAsset()
+    // 10. Live Automerge WASM CRDT sync using the exact WASM binary fetched & decompressed from SSTORE2 rawAsset()
     {
       const peerListeners = new Map<
         string,

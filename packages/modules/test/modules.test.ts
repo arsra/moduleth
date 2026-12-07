@@ -20,7 +20,7 @@ import {
   boardExtensionAbi,
   moduleRegistryAbi,
   modulethAppAbi,
-} from "../../ethfs-utils/src/index.ts";
+} from "../../sstore2-utils/src/index.ts";
 import {
   DEFAULT_MAX_RELAYS,
   buildJoinRoomOptions,

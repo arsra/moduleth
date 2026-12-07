@@ -9,7 +9,7 @@
     "test": "tsc --noEmit"
   },
   "dependencies": {
-    "@moduleth/ethfs-utils": "workspace:*",
+    "@moduleth/sstore2-utils": "workspace:*",
     "viem": "^2.21.54"
   }
 }

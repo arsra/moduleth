@@ -29,7 +29,7 @@ await build({
   minify: true,
 });
 
-// 3. Build shared vendor Preact + hooks + jsx-runtime ESM bundle for EthFS deduplication
+// 3. Build shared vendor Preact + hooks + jsx-runtime ESM bundle for SSTORE2 deduplication
 const preactEntry = resolve(distDir, "_preact-entry.js");
 writeFileSync(
   preactEntry,

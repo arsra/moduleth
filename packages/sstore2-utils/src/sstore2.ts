@@ -79,9 +79,6 @@ export function splitIntoSSTORE2Chunks(
   return chunks;
 }
 
-/** Alias retained for existing callers */
-export const splitIntoEthFSChunks = splitIntoSSTORE2Chunks;
-
 export function gzipBuffer(input: Uint8Array | string): Uint8Array {
   const buf = typeof input === "string" ? Buffer.from(input, "utf8") : input;
   return new Uint8Array(gzipSync(buf, { level: 9 }));
@@ -165,8 +162,13 @@ export async function uploadChunksToSSTORE2({
       throw new Error(`Chunk ${i + 1}/${chunks.length} SSTORE2 deploy reverted for ${label}`);
     }
 
-    const verifiedCode = await publicClient.getCode({ address: pointer });
-    if (!verifiedCode || !verifiedCode.startsWith("0x00") || verifiedCode.length !== expectedHexChars) {
+    const verifiedCode = await waitForDeployedChunkCode(
+      publicClient,
+      pointer,
+      expectedHexChars,
+      receipt.blockNumber
+    );
+    if (!verifiedCode) {
       throw new Error(
         `Chunk ${i + 1}/${chunks.length} bytecode missing after CREATE2 deploy (${pointer}) for ${label}`
       );
@@ -188,4 +190,36 @@ export async function uploadChunksToSSTORE2({
     reusedChunks,
     byteLength: data.length,
   };
+}
+
+async function waitForDeployedChunkCode(
+  publicClient: PublicClient<Transport, Chain | undefined>,
+  pointer: Address,
+  expectedHexChars: number,
+  blockNumber: bigint,
+  maxAttempts = 6,
+  retryDelayMs = 500
+): Promise<Hex | null> {
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    let code: Hex | undefined;
+    try {
+      code = await publicClient.getCode({
+        address: pointer,
+        blockNumber,
+      });
+    } catch {
+      try {
+        code = await publicClient.getCode({ address: pointer });
+      } catch {
+        code = undefined;
+      }
+    }
+    if (code && code.startsWith("0x00") && code.length === expectedHexChars) {
+      return code;
+    }
+    if (attempt + 1 < maxAttempts) {
+      await new Promise((r) => setTimeout(r, retryDelayMs));
+    }
+  }
+  return null;
 }

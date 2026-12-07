@@ -1,7 +1,8 @@
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { gunzipSync } from "node:zlib";
 import { existsSync, readFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { dirname, isAbsolute, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import {
   type Address,
   type Hex,
@@ -14,11 +15,11 @@ import {
   SAFE_SINGLETON_FACTORY,
   erc8244Abi,
   modulethFactoryAbi,
-} from "@moduleth/ethfs-utils";
+} from "@moduleth/sstore2-utils";
 
 /**
  * Binary-safe ERC-5219 ABI: `body` is decoded as raw `bytes` (`Hex`) instead of UTF-8 `string`
- * so gzipped (.gz) and WebAssembly (.wasm) EthFS payloads are never corrupted by UTF-8 replacement.
+ * so gzipped (.gz) and WebAssembly (.wasm) SSTORE2 payloads are never corrupted by UTF-8 replacement.
  */
 const binaryErc5219Abi = [
   {
@@ -164,10 +165,17 @@ export function createGatewayServer(opts: GatewayOptions = {}) {
 
   const clients = new Map<number, ReturnType<typeof createPublicClient>>();
   const immutableCache = new Map<string, CachedAsset>();
-  const deployFile =
-    opts.deployManifestPath ||
-    process.env.DEPLOY_MANIFEST ||
-    resolve(process.cwd(), ".local-deploy.json");
+  const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "../../..");
+
+  function resolveDeployManifestPath(rawPath: string | undefined): string {
+    const candidate = rawPath?.trim() || ".local-deploy.json";
+    if (isAbsolute(candidate)) return candidate;
+    const fromCwd = resolve(process.cwd(), candidate);
+    if (existsSync(fromCwd)) return fromCwd;
+    const fromRepoRoot = resolve(repoRoot, candidate);
+    if (existsSync(fromRepoRoot)) return fromRepoRoot;
+    return fromCwd;
+  }
 
   function readDeployManifest(): {
     chainId: number;
@@ -176,6 +184,9 @@ export function createGatewayServer(opts: GatewayOptions = {}) {
     boardExtension?: Address;
     sampleApp?: Address;
   } | null {
+    const deployFile = resolveDeployManifestPath(
+      opts.deployManifestPath || process.env.DEPLOY_MANIFEST
+    );
     if (!existsSync(deployFile)) return null;
     try {
       return JSON.parse(readFileSync(deployFile, "utf8"));

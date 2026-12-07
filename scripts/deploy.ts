@@ -28,7 +28,7 @@ import {
   predictChunkPointer,
   splitIntoSSTORE2Chunks,
   uploadChunksToSSTORE2,
-} from "../packages/ethfs-utils/src/index.ts";
+} from "../packages/sstore2-utils/src/index.ts";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const rootDir = resolve(__dirname, "..");
