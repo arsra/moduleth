@@ -8,7 +8,7 @@ import {
   parseInlineTokens,
   parseMarkdownBlocks,
   readDocText,
-  remapCursorAfterRemoteDiff,
+  remapSelectionWithCrdtCursors,
   spliceDocField,
   toggleChecklistLine,
   type DocsConfig,
@@ -310,11 +310,15 @@ function DocsView({
   const [copied, setCopied] = useState(false);
 
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const docRef = useRef<SharedDocsDoc>(handle.getDoc());
   const contentRef = useRef<string>(content);
   contentRef.current = content;
 
   useEffect(() => {
+    docRef.current = handle.getDoc();
     const unsubDoc = handle.subscribe((doc, meta) => {
+      const prevDoc = docRef.current;
+      docRef.current = doc;
       const nextTitle = readDocText(doc, "title");
       const nextContent = readDocText(doc, "content");
       const prevContent = contentRef.current;
@@ -322,7 +326,10 @@ function DocsView({
 
       const ta = textareaRef.current;
       if (meta.source === "remote" && ta && document.activeElement === ta) {
-        const remapped = remapCursorAfterRemoteDiff(
+        const remapped = remapSelectionWithCrdtCursors(
+          prevDoc,
+          doc,
+          "content",
           prevContent,
           nextContent,
           ta.selectionStart,

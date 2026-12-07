@@ -338,12 +338,17 @@ interface InternalDocRecord {
   destroyInternal: () => void;
 }
 
+export const DEFAULT_PERSIST_DEBOUNCE_MS = 300;
+export const DEFAULT_SYNC_THROTTLE_MS = 50;
+
 export function createCrdtService(opts: {
   transport: TransportService;
   config?: AutomergeConfig;
   persistence?: CrdtPersistenceAdapter;
   dbKey?: string;
   wasmInput?: string | Uint8Array;
+  persistDebounceMs?: number;
+  syncThrottleMs?: number;
 }): CrdtService {
   const persistenceMode: "indexeddb" | "memory" =
     opts.config?.persistence === "memory" ? "memory" : "indexeddb";
@@ -478,11 +483,26 @@ export function createCrdtService(opts: {
       }
     }
 
+    const persistDebounceMs =
+      typeof opts.persistDebounceMs === "number" && opts.persistDebounceMs >= 0
+        ? opts.persistDebounceMs
+        : DEFAULT_PERSIST_DEBOUNCE_MS;
+    const syncThrottleMs =
+      typeof opts.syncThrottleMs === "number" && opts.syncThrottleMs >= 0
+        ? opts.syncThrottleMs
+        : DEFAULT_SYNC_THROTTLE_MS;
     const peerSyncStates = new Map<string, Automerge.SyncState>();
     const syncedPeers = new Set<string>();
+    const inFlightPeers = new Set<string>();
+    const dirtySyncPeers = new Set<string>();
     const subscribers = new Set<
       (next: T, meta: { source: CrdtChangeSource }) => void
     >();
+    let persistTimer: ReturnType<typeof setTimeout> | null = null;
+    let dirtySnapshot = false;
+    let syncThrottleTimer: ReturnType<typeof setTimeout> | null = null;
+    let pendingThrottledBroadcast = false;
+    let lastBroadcastAt = 0;
     let inFlightSave: Promise<void> = Promise.resolve();
     let destroyed = false;
 
@@ -494,7 +514,12 @@ export function createCrdtService(opts: {
       }
     }
 
-    function persistSnapshot(): Promise<void> {
+    function persistSnapshotNow(): Promise<void> {
+      if (persistTimer !== null) {
+        clearTimeout(persistTimer);
+        persistTimer = null;
+      }
+      dirtySnapshot = false;
       const bytes = Automerge.save(doc);
       persistedBytes = bytes.byteLength;
       lastUpdatedAt = Date.now();
@@ -502,6 +527,47 @@ export function createCrdtService(opts: {
         .catch(() => {})
         .then(() => docPersistence.save(docId, bytes));
       return inFlightSave;
+    }
+
+    function schedulePersistSnapshot(): void {
+      lastUpdatedAt = Date.now();
+      if (persistDebounceMs === 0) {
+        void persistSnapshotNow();
+        return;
+      }
+      dirtySnapshot = true;
+      if (persistTimer !== null) {
+        clearTimeout(persistTimer);
+      }
+      persistTimer = setTimeout(() => {
+        persistTimer = null;
+        if (!destroyed && dirtySnapshot) {
+          void persistSnapshotNow();
+        }
+      }, persistDebounceMs);
+    }
+
+    const flushOnPageHide = () => {
+      if (!destroyed && dirtySnapshot) {
+        void persistSnapshotNow();
+      }
+    };
+    const flushOnVisibilityChange = () => {
+      if (
+        typeof document !== "undefined" &&
+        document.visibilityState === "hidden"
+      ) {
+        flushOnPageHide();
+      }
+    };
+    if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+      window.addEventListener("pagehide", flushOnPageHide);
+    }
+    if (
+      typeof document !== "undefined" &&
+      typeof document.addEventListener === "function"
+    ) {
+      document.addEventListener("visibilitychange", flushOnVisibilityChange);
     }
 
     function getOrInitSyncState(peerId: string): Automerge.SyncState {
@@ -515,27 +581,77 @@ export function createCrdtService(opts: {
 
     async function syncWithPeer(peerId: string): Promise<void> {
       if (destroyed) return;
-      const prevState = getOrInitSyncState(peerId);
-      const [nextState, message] = Automerge.generateSyncMessage(doc, prevState);
-      peerSyncStates.set(peerId, nextState);
-      if (message) {
-        await syncChannel.send(encodeCrdtSyncFrame(docId, message), peerId);
-      } else {
-        syncedPeers.add(peerId);
+      if (inFlightPeers.has(peerId)) {
+        // Transport send is still draining (Trystero awaits WebRTC `bufferedamountlow` > 64 KB);
+        // coalesce all edits made during backpressure into the very next sync message.
+        dirtySyncPeers.add(peerId);
+        return;
+      }
+      inFlightPeers.add(peerId);
+      try {
+        do {
+          dirtySyncPeers.delete(peerId);
+          if (destroyed) return;
+          const prevState = getOrInitSyncState(peerId);
+          const [nextState, message] = Automerge.generateSyncMessage(
+            doc,
+            prevState
+          );
+          peerSyncStates.set(peerId, nextState);
+          if (message) {
+            await syncChannel.send(encodeCrdtSyncFrame(docId, message), peerId);
+          } else {
+            syncedPeers.add(peerId);
+          }
+        } while (!destroyed && dirtySyncPeers.has(peerId));
+      } catch {
+        // Peer disconnected mid-drain; peerLeave/reconnect resets sync state
+      } finally {
+        inFlightPeers.delete(peerId);
       }
     }
 
     async function syncWithAllPeers(): Promise<void> {
       if (destroyed) return;
+      lastBroadcastAt = Date.now();
       const peers = opts.transport.getPeers();
       await Promise.all(peers.map((peerId) => syncWithPeer(peerId)));
+    }
+
+    function scheduleThrottledBroadcast(): void {
+      if (destroyed) return;
+      if (syncThrottleMs === 0) {
+        void syncWithAllPeers();
+        return;
+      }
+      const now = Date.now();
+      const elapsed = now - lastBroadcastAt;
+      if (elapsed >= syncThrottleMs && syncThrottleTimer === null) {
+        void syncWithAllPeers();
+        return;
+      }
+      pendingThrottledBroadcast = true;
+      if (syncThrottleTimer === null) {
+        const delay = Math.max(0, syncThrottleMs - elapsed);
+        syncThrottleTimer = setTimeout(() => {
+          syncThrottleTimer = null;
+          if (!destroyed && pendingThrottledBroadcast) {
+            pendingThrottledBroadcast = false;
+            void syncWithAllPeers();
+          }
+        }, delay);
+      }
     }
 
     async function announceAndSyncPeer(peerId: string): Promise<void> {
       if (destroyed) return;
       peerSyncStates.set(peerId, Automerge.initSyncState());
       syncedPeers.delete(peerId);
-      await syncChannel.send(encodeCrdtHelloFrame(docId), peerId);
+      try {
+        await syncChannel.send(encodeCrdtHelloFrame(docId), peerId);
+      } catch {
+        return;
+      }
       await syncWithPeer(peerId);
     }
 
@@ -550,9 +666,9 @@ export function createCrdtService(opts: {
           : Automerge.change(doc, mutator);
         if (!headsEqual(prevHeads, Automerge.getHeads(doc))) {
           syncedPeers.clear();
-          void persistSnapshot();
+          schedulePersistSnapshot();
           notify("local");
-          void syncWithAllPeers();
+          scheduleThrottledBroadcast();
         }
         return doc;
       },
@@ -570,19 +686,44 @@ export function createCrdtService(opts: {
         };
       },
       async syncNow(targetPeerId?: string) {
+        if (!targetPeerId && syncThrottleTimer !== null) {
+          clearTimeout(syncThrottleTimer);
+          syncThrottleTimer = null;
+          pendingThrottledBroadcast = false;
+        }
         if (targetPeerId) {
           await announceAndSyncPeer(targetPeerId);
         } else {
+          lastBroadcastAt = Date.now();
           const peers = opts.transport.getPeers();
           await Promise.all(peers.map((peerId) => announceAndSyncPeer(peerId)));
         }
       },
       async flushPersistence() {
-        await inFlightSave;
+        if (dirtySnapshot || persistTimer !== null) {
+          await persistSnapshotNow();
+        } else {
+          await inFlightSave;
+        }
       },
       async clearLocalSnapshot() {
+        if (persistTimer !== null) {
+          clearTimeout(persistTimer);
+          persistTimer = null;
+        }
+        dirtySnapshot = false;
+        if (syncThrottleTimer !== null) {
+          clearTimeout(syncThrottleTimer);
+          syncThrottleTimer = null;
+        }
+        pendingThrottledBroadcast = false;
+        inFlightPeers.clear();
+        dirtySyncPeers.clear();
         persistedBytes = 0;
-        await docPersistence.clear(docId);
+        inFlightSave = inFlightSave
+          .catch(() => {})
+          .then(() => docPersistence.clear(docId));
+        await inFlightSave;
       },
       destroy() {
         rec.destroyInternal();
@@ -611,7 +752,7 @@ export function createCrdtService(opts: {
         peerSyncStates.set(peerId, nextState);
         const changed = !headsEqual(prevHeads, Automerge.getHeads(doc));
         if (changed) {
-          void persistSnapshot();
+          schedulePersistSnapshot();
           notify("remote");
           // Forward newly merged remote changes to any other connected peers in the mesh
           for (const otherPeer of opts.transport.getPeers()) {
@@ -629,6 +770,7 @@ export function createCrdtService(opts: {
       onPeerLeave(peerId: string) {
         peerSyncStates.delete(peerId);
         syncedPeers.delete(peerId);
+        dirtySyncPeers.delete(peerId);
       },
       async onTransportReady() {
         const peers = opts.transport.getPeers();
@@ -643,6 +785,33 @@ export function createCrdtService(opts: {
       destroyInternal() {
         if (destroyed) return;
         destroyed = true;
+        if (persistTimer !== null) {
+          clearTimeout(persistTimer);
+          persistTimer = null;
+        }
+        dirtySnapshot = false;
+        if (syncThrottleTimer !== null) {
+          clearTimeout(syncThrottleTimer);
+          syncThrottleTimer = null;
+        }
+        pendingThrottledBroadcast = false;
+        inFlightPeers.clear();
+        dirtySyncPeers.clear();
+        if (
+          typeof window !== "undefined" &&
+          typeof window.removeEventListener === "function"
+        ) {
+          window.removeEventListener("pagehide", flushOnPageHide);
+        }
+        if (
+          typeof document !== "undefined" &&
+          typeof document.removeEventListener === "function"
+        ) {
+          document.removeEventListener(
+            "visibilitychange",
+            flushOnVisibilityChange
+          );
+        }
         subscribers.clear();
         peerSyncStates.clear();
         syncedPeers.clear();

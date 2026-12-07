@@ -163,8 +163,7 @@ export function spliceDocField(
     }
   }
 
-  draft.updatedAt = Date.now();
-  if (editorLabel) {
+  if (editorLabel && draft.lastEditor !== editorLabel) {
     draft.lastEditor = editorLabel;
   }
   return true;
@@ -196,6 +195,119 @@ export function remapCursorAfterRemoteDiff(
     start: Math.min(nextText.length, mapPos(selStart)),
     end: Math.min(nextText.length, mapPos(selEnd)),
   };
+}
+
+/**
+ * Resolves `<textarea>` selection offsets across remote CRDT merges using Automerge's
+ * native character-`OpId` cursor API (`Automerge.next.getCursor` / `getCursorPosition`),
+ * preserving exact caret placement even across multi-hunk remote sync batches and emoji.
+ * Falls back to `remapCursorAfterRemoteDiff` if `prevDoc`/`nextDoc` are non-Automerge mocks.
+ */
+export function remapSelectionWithCrdtCursors(
+  prevDoc: SharedDocsDoc,
+  nextDoc: SharedDocsDoc,
+  field: "title" | "content",
+  prevText: string,
+  nextText: string,
+  selStart: number,
+  selEnd: number
+): { start: number; end: number } {
+  if (prevText === nextText) {
+    return {
+      start: Math.max(0, Math.min(selStart, nextText.length)),
+      end: Math.max(0, Math.min(selEnd, nextText.length)),
+    };
+  }
+
+  try {
+    const mapOffset = (rawPos: number): number => {
+      if (prevText.length === 0 || rawPos <= 0) {
+        if (prevText.length === 0) return 0;
+        const cur0 = Automerge.next.getCursor(
+          prevDoc as Automerge.Doc<SharedDocsDoc>,
+          [field],
+          0,
+          "after"
+        );
+        return Math.max(
+          0,
+          Math.min(
+            nextText.length,
+            Automerge.next.getCursorPosition(
+              nextDoc as Automerge.Doc<SharedDocsDoc>,
+              [field],
+              cur0
+            )
+          )
+        );
+      }
+
+      if (rawPos >= prevText.length) {
+        const endsWithPair =
+          prevText.length >= 2 &&
+          isLowSurrogate(prevText.charCodeAt(prevText.length - 1)) &&
+          isHighSurrogate(prevText.charCodeAt(prevText.length - 2));
+        const lastCharStart = prevText.length - (endsWithPair ? 2 : 1);
+        const curBefore = Automerge.next.getCursor(
+          prevDoc as Automerge.Doc<SharedDocsDoc>,
+          [field],
+          lastCharStart,
+          "before"
+        );
+        const curAfter = Automerge.next.getCursor(
+          prevDoc as Automerge.Doc<SharedDocsDoc>,
+          [field],
+          lastCharStart,
+          "after"
+        );
+        const posBefore = Automerge.next.getCursorPosition(
+          nextDoc as Automerge.Doc<SharedDocsDoc>,
+          [field],
+          curBefore
+        );
+        const posAfter = Automerge.next.getCursorPosition(
+          nextDoc as Automerge.Doc<SharedDocsDoc>,
+          [field],
+          curAfter
+        );
+        if (posBefore === posAfter) {
+          const nextHasPair =
+            posAfter + 1 < nextText.length &&
+            isHighSurrogate(nextText.charCodeAt(posAfter)) &&
+            isLowSurrogate(nextText.charCodeAt(posAfter + 1));
+          return Math.min(nextText.length, posAfter + (nextHasPair ? 2 : 1));
+        }
+        return Math.max(0, Math.min(nextText.length, posAfter));
+      }
+
+      let clamped = rawPos;
+      if (
+        clamped > 0 &&
+        isLowSurrogate(prevText.charCodeAt(clamped)) &&
+        isHighSurrogate(prevText.charCodeAt(clamped - 1))
+      ) {
+        clamped--;
+      }
+      const cur = Automerge.next.getCursor(
+        prevDoc as Automerge.Doc<SharedDocsDoc>,
+        [field],
+        clamped,
+        "after"
+      );
+      const resolved = Automerge.next.getCursorPosition(
+        nextDoc as Automerge.Doc<SharedDocsDoc>,
+        [field],
+        cur
+      );
+      return Math.max(0, Math.min(nextText.length, resolved));
+    };
+
+    const start = mapOffset(selStart);
+    const end = selEnd === selStart ? start : Math.max(start, mapOffset(selEnd));
+    return { start, end };
+  } catch {
+    return remapCursorAfterRemoteDiff(prevText, nextText, selStart, selEnd);
+  }
 }
 
 export type ToolbarAction =

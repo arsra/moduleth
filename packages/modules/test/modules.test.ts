@@ -91,6 +91,7 @@ import {
   parseMarkdownBlocks,
   readDocText,
   remapCursorAfterRemoteDiff,
+  remapSelectionWithCrdtCursors,
   sanitizeMarkdownUrl,
   spliceDocField,
   toggleChecklistLine,
@@ -1713,21 +1714,38 @@ assert.equal(sanitizeMarkdownUrl("data:text/html,<script>alert(1)</script>"), nu
   }
 }
 
-// Live two-peer Automerge WASM CRDT character-level splice convergence
+// Live two-peer Automerge WASM CRDT character-level splice convergence + debounced persistence
 {
+  let docsSaveCalls = 0;
+  let lastSavedDocsBytes: Uint8Array | null = null;
+  const spyDocsPersistence = {
+    async load() {
+      return lastSavedDocsBytes;
+    },
+    async save(_docId: string, binary: Uint8Array) {
+      docsSaveCalls++;
+      lastSavedDocsBytes = new Uint8Array(binary);
+    },
+    async clear() {
+      lastSavedDocsBytes = null;
+    },
+  };
+
   const docsHub = createInMemoryMesh("moduleth:31337:docs-crdt");
   const peerA = docsHub.connectPeer("docs-peer-a");
   const peerB = docsHub.connectPeer("docs-peer-b");
 
   const crdtA = createCrdtService({
     transport: peerA,
-    persistence: createMemoryCrdtPersistence(),
+    persistence: spyDocsPersistence,
     wasmInput: wasmBytes,
+    persistDebounceMs: 60,
   });
   const crdtB = createCrdtService({
     transport: peerB,
     persistence: createMemoryCrdtPersistence(),
     wasmInput: wasmBytes,
+    persistDebounceMs: 60,
   });
 
   const handleA = await crdtA.openDocument<SharedDocsDoc>("docs", {
@@ -1740,6 +1758,32 @@ assert.equal(sanitizeMarkdownUrl("data:text/html,<script>alert(1)</script>"), nu
     handleA.getHeads(),
     handleB.getHeads(),
     "Offline peers loading DOCS_GENESIS_BYTES must share identical root heads"
+  );
+
+  // Rapid per-keystroke Automerge.change() calls coalesce into 1 debounced full-snapshot save
+  const typedBurst = "Automerge RLE compresses per-keystroke CRDT edits cleanly.";
+  let buf = "";
+  for (const ch of typedBurst) {
+    buf += ch;
+    const snap = buf;
+    handleA.change((draft) => {
+      spliceDocField(draft, "content", snap, "alice");
+    });
+  }
+  assert.equal(
+    docsSaveCalls,
+    0,
+    "Full Automerge.save() snapshot must be debounced during rapid keystroke bursts"
+  );
+  await new Promise((r) => setTimeout(r, 90));
+  assert.equal(
+    docsSaveCalls,
+    1,
+    "Rapid keystroke burst must coalesce into a single persisted snapshot"
+  );
+  assert(
+    lastSavedDocsBytes && lastSavedDocsBytes.byteLength < 600,
+    `Expected compact RLE snapshot without per-keystroke metadata bloat, got ${lastSavedDocsBytes?.byteLength}B`
   );
 
   handleA.change((draft) => {
@@ -1774,6 +1818,245 @@ assert.equal(sanitizeMarkdownUrl("data:text/html,<script>alert(1)</script>"), nu
 
   crdtA.destroy();
   crdtB.destroy();
+}
+
+// Verify 50ms sync throttle + WebRTC `bufferedamountlow` backpressure coalescing
+{
+  let enableBackpressureStall = false;
+  let slowDrainGate: (() => void) | null = null;
+  let outboundSyncFramesFromSlowSender = 0;
+  const listeners = new Map<string, Set<(d: DataPayload, from: string) => void>>();
+
+  function makeBackpressureTransport(
+    selfId: string,
+    otherId: string,
+    gateOutbound: boolean
+  ): TransportService {
+    const mySet = new Set<(d: DataPayload, from: string) => void>();
+    listeners.set(selfId, mySet);
+    const st: TransportStatus = {
+      state: "ready",
+      roomId: "moduleth:31337:backpressure",
+      selfPeerId: selfId,
+      peerIds: [otherId],
+      relays: [],
+      openRelayCount: 1,
+      relaySource: "default",
+      relayOnly: false,
+      hasTurn: false,
+      turnSourceSummary: "test",
+    };
+    return {
+      roomId: st.roomId,
+      getSelfPeerId: () => selfId,
+      getPeers: () => [otherId],
+      getStatus: () => st,
+      getRoom: () => null,
+      getLocalSettings: () => ({ customRelays: [], turnServers: [] }),
+      async updateLocalSettings() {},
+      async resetLocalSettings() {},
+      async enterRoom() {},
+      async leaveRoom() {},
+      openGateModal() {},
+      async reconnect() {},
+      onStatusChange: (cb) => {
+        cb(st);
+        return () => {};
+      },
+      onPeerJoin: () => () => {},
+      onPeerLeave: () => () => {},
+      createChannel<T extends DataPayload = DataPayload>(
+        name: string
+      ): TransportChannel<T> {
+        return {
+          name,
+          async send(data: T) {
+            const bytes =
+              data instanceof Uint8Array
+                ? new Uint8Array(data)
+                : (data as unknown as Uint8Array);
+            if (gateOutbound && bytes[0] === 0x01) {
+              outboundSyncFramesFromSlowSender++;
+              if (enableBackpressureStall && slowDrainGate === null) {
+                // Simulate WebRTC channel.bufferedAmount > 64KB waiting on `bufferedamountlow`
+                await new Promise<void>((resolve) => {
+                  slowDrainGate = resolve;
+                });
+              }
+            }
+            const peerSet = listeners.get(otherId);
+            if (peerSet) {
+              for (const fn of peerSet) fn(bytes as unknown as DataPayload, selfId);
+            }
+          },
+          onReceive(handler) {
+            const wrapped = (d: DataPayload, from: string) =>
+              handler(d as T, from);
+            mySet.add(wrapped);
+            return () => mySet.delete(wrapped);
+          },
+        };
+      },
+    };
+  }
+
+  const crdtFastWriter = createCrdtService({
+    transport: makeBackpressureTransport("writer", "reader", true),
+    persistence: createMemoryCrdtPersistence(),
+    wasmInput: wasmBytes,
+    syncThrottleMs: 50,
+  });
+  const crdtSlowReader = createCrdtService({
+    transport: makeBackpressureTransport("reader", "writer", false),
+    persistence: createMemoryCrdtPersistence(),
+    wasmInput: wasmBytes,
+    syncThrottleMs: 50,
+  });
+
+  const writerDoc = await crdtFastWriter.openDocument<SharedDocsDoc>("docs", {
+    genesisBytes: DOCS_GENESIS_BYTES,
+  });
+  const readerDoc = await crdtSlowReader.openDocument<SharedDocsDoc>("docs", {
+    genesisBytes: DOCS_GENESIS_BYTES,
+  });
+  // Let initial hello handshake settle before engaging backpressure stall
+  await new Promise((r) => setTimeout(r, 60));
+  outboundSyncFramesFromSlowSender = 0;
+  enableBackpressureStall = true;
+
+  // Type 30 individual keystrokes while send #1 is stalled on WebRTC backpressure
+  let acc = "";
+  for (let i = 0; i < 30; i++) {
+    acc += String.fromCharCode(65 + (i % 26));
+    const nextVal = acc;
+    writerDoc.change((draft) => {
+      spliceDocField(draft, "content", nextVal, "writer");
+    });
+  }
+
+  // Even after the 50ms throttle window elapses, 0 extra frames are queued while send #1 is draining!
+  await new Promise((r) => setTimeout(r, 70));
+  assert.equal(
+    outboundSyncFramesFromSlowSender,
+    1,
+    "Must not queue extra sync frames while WebRTC send is awaiting bufferedamountlow"
+  );
+
+  // Fire `bufferedamountlow` -> Automerge packs all 29 remaining keystrokes into the very next sync frame!
+  enableBackpressureStall = false;
+  assert(slowDrainGate !== null);
+  const releaseDrain = slowDrainGate as () => void;
+  slowDrainGate = null;
+  releaseDrain();
+  await new Promise((r) => setTimeout(r, 30));
+
+  assert.equal(readDocText(readerDoc.getDoc(), "content"), acc);
+  assert(
+    outboundSyncFramesFromSlowSender <= 3,
+    `Expected <= 3 total sync frames for 30 backpressured keystrokes, got ${outboundSyncFramesFromSlowSender}`
+  );
+
+  crdtFastWriter.destroy();
+  crdtSlowReader.destroy();
+}
+
+// Verify native Automerge CRDT `OpId` cursor remapping across multi-hunk remote sync batches & EOF emoji
+{
+  const cursorMesh = createInMemoryMesh("moduleth:31337:docs-cursors");
+  const pAlice = cursorMesh.connectPeer("cur-alice");
+  const pBob = cursorMesh.connectPeer("cur-bob");
+
+  const svcAlice = createCrdtService({
+    transport: pAlice,
+    persistence: createMemoryCrdtPersistence(),
+    wasmInput: wasmBytes,
+    syncThrottleMs: 0,
+  });
+  const svcBob = createCrdtService({
+    transport: pBob,
+    persistence: createMemoryCrdtPersistence(),
+    wasmInput: wasmBytes,
+    syncThrottleMs: 0,
+  });
+
+  const aliceHandle = await svcAlice.openDocument<SharedDocsDoc>("docs", {
+    genesisBytes: DOCS_GENESIS_BYTES,
+  });
+  const bobHandle = await svcBob.openDocument<SharedDocsDoc>("docs", {
+    genesisBytes: DOCS_GENESIS_BYTES,
+  });
+
+  aliceHandle.change((d) => {
+    spliceDocField(d, "content", "🚀 Hello world", "alice");
+  });
+  await new Promise((r) => setTimeout(r, 30));
+
+  // Snapshot Alice's doc while her selection covers "world" [9..14]
+  const prevAliceDoc = aliceHandle.getDoc();
+  const prevAliceText = readDocText(prevAliceDoc, "content");
+  assert.equal(prevAliceText.slice(9, 14), "world");
+
+  // Bob goes offline, edits BOTH before ("🛸 ") AND after ("!") Alice's selection, then syncs in one batch
+  await pBob.leaveRoom();
+  bobHandle.change((d) => {
+    spliceDocField(d, "content", "🛸 🚀 Hello world", "bob");
+  });
+  bobHandle.change((d) => {
+    spliceDocField(d, "content", "🛸 🚀 Hello world!", "bob");
+  });
+  await pBob.enterRoom();
+  await bobHandle.syncNow();
+  await new Promise((r) => setTimeout(r, 40));
+
+  const nextAliceDoc = aliceHandle.getDoc();
+  const nextAliceText = readDocText(nextAliceDoc, "content");
+  assert.equal(nextAliceText, "🛸 🚀 Hello world!");
+
+  const remappedMultiHunk = remapSelectionWithCrdtCursors(
+    prevAliceDoc,
+    nextAliceDoc,
+    "content",
+    prevAliceText,
+    nextAliceText,
+    9,
+    14
+  );
+  assert.deepEqual(remappedMultiHunk, { start: 12, end: 17 });
+  assert.equal(
+    nextAliceText.slice(remappedMultiHunk.start, remappedMultiHunk.end),
+    "world"
+  );
+
+  // EOF caret after trailing emoji ("Hello 🚀", pos = 8): stays pinned at 8 when Bob appends " world"
+  aliceHandle.change((d) => {
+    spliceDocField(d, "content", "Hello 🚀", "alice");
+  });
+  await new Promise((r) => setTimeout(r, 30));
+  const eofPrevDoc = aliceHandle.getDoc();
+  const eofPrevText = readDocText(eofPrevDoc, "content");
+  assert.equal(eofPrevText.length, 8);
+
+  bobHandle.change((d) => {
+    spliceDocField(d, "content", "Hello 🚀 below", "bob");
+  });
+  await new Promise((r) => setTimeout(r, 30));
+  const eofNextDoc = aliceHandle.getDoc();
+  const eofNextText = readDocText(eofNextDoc, "content");
+  assert.deepEqual(
+    remapSelectionWithCrdtCursors(
+      eofPrevDoc,
+      eofNextDoc,
+      "content",
+      eofPrevText,
+      eofNextText,
+      8,
+      8
+    ),
+    { start: 8, end: 8 }
+  );
+
+  svcAlice.destroy();
+  svcBob.destroy();
 }
 
 console.log(
