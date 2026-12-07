@@ -27,10 +27,13 @@ import {
   canConnectWithPrivacySettings,
   computeDeterministicRoomId,
   createRelayAttemptGuard,
+  hasTurnRelayUrl,
   parseTurnCredentialsPayload,
+  probeTurnServers,
   resolveRelayOnly,
   resolveRelays,
   shouldAutoConnectOnBoot,
+  type MinimalRTCPeerConnection,
   type MinimalWebSocketLike,
 } from "../src/trystero-helpers.ts";
 import {
@@ -589,6 +592,99 @@ assert.deepEqual(parsedTurn, [
     credential: "secret-token",
   },
 ]);
+
+// TURN probe helper tests (STUN-only rejection, relay success, 401 failure, cleanup)
+assert.equal(hasTurnRelayUrl([{ urls: "stun:stun.l.google.com:19302" }]), false);
+assert.equal(hasTurnRelayUrl(parsedTurn), true);
+
+{
+  const stunOnlyRes = await probeTurnServers([
+    { urls: "stun:stun.l.google.com:19302" },
+  ]);
+  assert.equal(stunOnlyRes.ok, false);
+  assert.match(stunOnlyRes.summary, /No turn:\/turns:/i);
+
+  let closedCount = 0;
+  let seenPolicy = "";
+  class MockOkPC implements MinimalRTCPeerConnection {
+    iceGatheringState = "gathering";
+    onicecandidate: MinimalRTCPeerConnection["onicecandidate"] = null;
+    onicecandidateerror: MinimalRTCPeerConnection["onicecandidateerror"] = null;
+    onicegatheringstatechange: MinimalRTCPeerConnection["onicegatheringstatechange"] =
+      null;
+    constructor(cfg: { iceTransportPolicy: "relay" }) {
+      seenPolicy = cfg.iceTransportPolicy;
+    }
+    createDataChannel() {
+      return {};
+    }
+    async createOffer() {
+      return { type: "offer", sdp: "" };
+    }
+    async setLocalDescription() {
+      queueMicrotask(() => {
+        this.onicecandidate?.({
+          candidate: {
+            type: "relay",
+            url: "turns:turn.moduleth.xyz:5349",
+            candidate:
+              "candidate:1 1 udp 16777215 198.51.100.1 50000 typ relay raddr 0.0.0.0 rport 0",
+          },
+        });
+      });
+    }
+    close() {
+      closedCount++;
+    }
+  }
+
+  const okRes = await probeTurnServers(parsedTurn, {
+    PeerConnectionCtor: MockOkPC,
+    timeoutMs: 2_000,
+  });
+  assert.equal(okRes.ok, true);
+  assert.equal(seenPolicy, "relay");
+  assert.equal(okRes.relayUrl, "turns:turn.moduleth.xyz:5349");
+  assert.equal(closedCount, 1);
+
+  class Mock401PC implements MinimalRTCPeerConnection {
+    iceGatheringState = "gathering";
+    onicecandidate: MinimalRTCPeerConnection["onicecandidate"] = null;
+    onicecandidateerror: MinimalRTCPeerConnection["onicecandidateerror"] = null;
+    onicegatheringstatechange: MinimalRTCPeerConnection["onicegatheringstatechange"] =
+      null;
+    createDataChannel() {
+      return {};
+    }
+    async createOffer() {
+      return { type: "offer", sdp: "" };
+    }
+    async setLocalDescription() {
+      queueMicrotask(() => {
+        this.onicecandidateerror?.({
+          url: "turns:turn.moduleth.xyz:5349",
+          errorCode: 401,
+          errorText: "Unauthorized",
+        });
+        this.iceGatheringState = "complete";
+        this.onicecandidate?.({ candidate: null });
+      });
+    }
+    close() {
+      closedCount++;
+    }
+  }
+
+  const errRes = await probeTurnServers(parsedTurn, {
+    PeerConnectionCtor: Mock401PC,
+    timeoutMs: 2_000,
+  });
+  assert.equal(errRes.ok, false);
+  assert.equal(errRes.errors.length, 1);
+  assert.equal(errRes.errors[0].errorCode, 401);
+  assert.match(errRes.summary, /401 Unauthorized/);
+  assert.equal(closedCount, 2);
+}
 
 assert.equal(resolveRelayOnly({ defaultRelayOnly: false }, { customRelays: [], turnServers: [], relayOnly: true }), true);
 assert.equal(shouldAutoConnectOnBoot({ customRelays: [], turnServers: [] }), false);

@@ -18,10 +18,12 @@ import {
   fetchRemoteTurnServers,
   normalizeRelayUrls,
   parseRelayText,
+  probeTurnServers,
   resolveRelayOnly,
   resolveRelays,
   sanitizeTurnItem,
   shouldAutoConnectOnBoot,
+  type TurnProbeResult,
   type WebSocketConstructorLike,
 } from "./trystero-helpers.ts";
 import type {
@@ -610,6 +612,10 @@ function ConnectivityHeaderAndGate({
     resolveRelayOnly(config, transport.getLocalSettings())
   );
   const [busy, setBusy] = useState(false);
+  const [testingTurn, setTestingTurn] = useState(false);
+  const [turnTestResult, setTurnTestResult] = useState<TurnProbeResult | null>(
+    null
+  );
   const wrapRef = useRef<HTMLDivElement>(null);
 
   const initialLocal = transport.getLocalSettings();
@@ -652,6 +658,7 @@ function ConnectivityHeaderAndGate({
     setTurnCredEndpoint(saved.turnCredentialsUrl || "");
     setRelayOnly(resolveRelayOnly(config, saved));
     setAutoConnect(Boolean(saved.autoConnect));
+    setTurnTestResult(null);
   }
 
   useEffect(() => {
@@ -697,6 +704,51 @@ function ConnectivityHeaderAndGate({
     Boolean(turnCredEndpoint.trim()) ||
     ownerHasTurn;
   const relayBlockedWithoutTurn = relayOnly && !draftHasAnyTurn;
+
+  async function handleTestTurn() {
+    setTestingTurn(true);
+    setTurnTestResult(null);
+    try {
+      const serversToTest: TurnServerItem[] = [];
+      if (draftTurnItem) {
+        serversToTest.push(draftTurnItem);
+      }
+
+      const credUrl = (
+        turnCredEndpoint.trim() ||
+        config.turnCredentialsUrl ||
+        ""
+      ).trim();
+      if (credUrl) {
+        try {
+          const remote = await fetchRemoteTurnServers(credUrl);
+          serversToTest.push(...remote);
+        } catch (err) {
+          if (serversToTest.length === 0) {
+            setTurnTestResult({
+              ok: false,
+              elapsedMs: 0,
+              errors: [],
+              summary: `TURN URL failed: ${(err as Error).message}`,
+            });
+            return;
+          }
+        }
+      }
+
+      if (Array.isArray(config.turnServers)) {
+        for (const raw of config.turnServers) {
+          const clean = sanitizeTurnItem(raw);
+          if (clean) serversToTest.push(clean);
+        }
+      }
+
+      const result = await probeTurnServers(serversToTest);
+      setTurnTestResult(result);
+    } finally {
+      setTestingTurn(false);
+    }
+  }
 
   async function saveDraftAndConnect(connectNow: boolean) {
     setBusy(true);
@@ -831,26 +883,31 @@ function ConnectivityHeaderAndGate({
           <input
             type="text"
             value={turnUrl}
-            onInput={(e) => setTurnUrl((e.target as HTMLInputElement).value)}
-            placeholder="turns:turn.example.com:5349"
+            onInput={(e) => {
+              setTurnUrl((e.target as HTMLInputElement).value);
+              setTurnTestResult(null);
+            }}
+            placeholder="turns:turn.example.com:5349, turn:turn.example.com:3478"
             style={inputStyle}
           />
           <div style={{ display: "flex", gap: "0.4rem" }}>
             <input
               type="text"
               value={turnUsername}
-              onInput={(e) =>
-                setTurnUsername((e.target as HTMLInputElement).value)
-              }
+              onInput={(e) => {
+                setTurnUsername((e.target as HTMLInputElement).value);
+                setTurnTestResult(null);
+              }}
               placeholder="TURN username"
               style={inputStyle}
             />
             <input
               type="password"
               value={turnCredential}
-              onInput={(e) =>
-                setTurnCredential((e.target as HTMLInputElement).value)
-              }
+              onInput={(e) => {
+                setTurnCredential((e.target as HTMLInputElement).value);
+                setTurnTestResult(null);
+              }}
               placeholder="TURN credential"
               style={inputStyle}
             />
@@ -858,12 +915,46 @@ function ConnectivityHeaderAndGate({
           <input
             type="url"
             value={turnCredEndpoint}
-            onInput={(e) =>
-              setTurnCredEndpoint((e.target as HTMLInputElement).value)
-            }
+            onInput={(e) => {
+              setTurnCredEndpoint((e.target as HTMLInputElement).value);
+              setTurnTestResult(null);
+            }}
             placeholder="Optional https://... TURN credentials JSON URL"
             style={inputStyle}
           />
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: "0.5rem",
+              flexWrap: "wrap",
+            }}
+          >
+            <button
+              type="button"
+              class="mth-btn"
+              disabled={busy || testingTurn || !draftHasAnyTurn}
+              onClick={() => void handleTestTurn()}
+              style={{ fontSize: "0.73rem", padding: "0.3rem 0.65rem" }}
+            >
+              {testingTurn ? "Testing TURN…" : "Test TURN"}
+            </button>
+            {turnTestResult && (
+              <span
+                style={{
+                  fontSize: "0.72rem",
+                  color: turnTestResult.ok ? "#4ade80" : "#ff9b9b",
+                  flex: "1 1 180px",
+                  textAlign: "right",
+                  wordBreak: "break-word",
+                }}
+              >
+                {turnTestResult.ok ? "✓ " : "✕ "}
+                {turnTestResult.summary}
+              </span>
+            )}
+          </div>
         </div>
 
         <div>

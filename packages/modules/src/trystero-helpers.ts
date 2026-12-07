@@ -385,6 +385,223 @@ export function parseTurnCredentialsPayload(payload: unknown): TurnServerItem[] 
   return [];
 }
 
+export function hasTurnRelayUrl(servers: readonly TurnServerItem[]): boolean {
+  for (const item of servers) {
+    const list = Array.isArray(item.urls) ? item.urls : [item.urls];
+    for (const u of list) {
+      if (/^turns?:/i.test(u.trim())) return true;
+    }
+  }
+  return false;
+}
+
+export interface TurnProbeError {
+  url: string;
+  errorCode: number;
+  errorText: string;
+}
+
+export interface TurnProbeResult {
+  ok: boolean;
+  elapsedMs: number;
+  relayCandidate?: string;
+  relayUrl?: string;
+  errors: TurnProbeError[];
+  summary: string;
+}
+
+export interface MinimalRTCPeerConnection {
+  iceGatheringState: string;
+  onicecandidate:
+    | ((ev: {
+        candidate?: {
+          candidate?: string;
+          type?: string | null;
+          url?: string | null;
+        } | null;
+      }) => void)
+    | null;
+  onicecandidateerror:
+    | ((ev: {
+        url?: string;
+        errorCode?: number;
+        errorText?: string;
+      }) => void)
+    | null;
+  onicegatheringstatechange: (() => void) | null;
+  createDataChannel(label: string): unknown;
+  createOffer(): Promise<unknown>;
+  setLocalDescription(desc: unknown): Promise<void>;
+  close(): void;
+}
+
+export type RTCPeerConnectionCtorLike = new (config: {
+  iceServers: TurnServerItem[];
+  iceTransportPolicy: "relay";
+}) => MinimalRTCPeerConnection;
+
+function formatTurnProbeError(err: TurnProbeError): string {
+  const codePart = err.errorCode ? String(err.errorCode) : "error";
+  const textPart = err.errorText?.trim()
+    ? err.errorText.trim()
+    : err.errorCode === 401
+    ? "Unauthorized"
+    : err.errorCode === 701
+    ? "Server unreachable or timed out"
+    : "ICE error";
+  const urlPart = err.url ? ` (${err.url})` : "";
+  return `${codePart} ${textPart}${urlPart}`;
+}
+
+/**
+ * Probes configured TURN servers by opening an isolated `RTCPeerConnection` with
+ * `iceTransportPolicy: "relay"` and waiting for a `relay` ICE candidate (or `onicecandidateerror` / timeout).
+ */
+export async function probeTurnServers(
+  servers: readonly TurnServerItem[],
+  opts?: {
+    timeoutMs?: number;
+    PeerConnectionCtor?: RTCPeerConnectionCtorLike;
+  }
+): Promise<TurnProbeResult> {
+  const startedAt = Date.now();
+  if (!servers || servers.length === 0 || !hasTurnRelayUrl(servers)) {
+    return {
+      ok: false,
+      elapsedMs: 0,
+      errors: [],
+      summary: "No turn:/turns: server URLs configured to check.",
+    };
+  }
+
+  const Ctor =
+    opts?.PeerConnectionCtor ??
+    (typeof RTCPeerConnection !== "undefined"
+      ? (RTCPeerConnection as unknown as RTCPeerConnectionCtorLike)
+      : undefined);
+
+  if (!Ctor) {
+    return {
+      ok: false,
+      elapsedMs: 0,
+      errors: [],
+      summary: "WebRTC RTCPeerConnection is unavailable in this browser.",
+    };
+  }
+
+  const timeoutMs = Math.max(500, opts?.timeoutMs ?? 6_000);
+  const errors: TurnProbeError[] = [];
+  let pc: MinimalRTCPeerConnection;
+  try {
+    pc = new Ctor({
+      iceServers: servers.map((s) => ({ ...s })),
+      iceTransportPolicy: "relay",
+    });
+  } catch (err) {
+    return {
+      ok: false,
+      elapsedMs: Date.now() - startedAt,
+      errors: [],
+      summary: `Invalid ICE config: ${(err as Error).message}`,
+    };
+  }
+
+  return await new Promise<TurnProbeResult>((resolve) => {
+    let settled = false;
+    const finish = (result: TurnProbeResult) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      pc.onicecandidate = null;
+      pc.onicecandidateerror = null;
+      pc.onicegatheringstatechange = null;
+      try {
+        pc.close();
+      } catch {}
+      resolve(result);
+    };
+
+    const failWithErrors = (fallbackMsg: string) => {
+      const elapsedMs = Date.now() - startedAt;
+      const summary =
+        errors.length > 0
+          ? `TURN failed: ${formatTurnProbeError(errors[0])}`
+          : fallbackMsg;
+      finish({
+        ok: false,
+        elapsedMs,
+        errors: [...errors],
+        summary,
+      });
+    };
+
+    const timer = setTimeout(() => {
+      failWithErrors(
+        `Timed out after ${(timeoutMs / 1000).toFixed(1)}s waiting for a TURN relay candidate.`
+      );
+    }, timeoutMs);
+
+    pc.onicecandidateerror = (ev) => {
+      errors.push({
+        url: ev.url || "",
+        errorCode: Number(ev.errorCode) || 0,
+        errorText: ev.errorText || "",
+      });
+    };
+
+    pc.onicecandidate = (ev) => {
+      const cand = ev.candidate;
+      if (!cand) {
+        if (!settled) {
+          failWithErrors(
+            "No TURN relay candidate gathered (check credentials, port, or firewall)."
+          );
+        }
+        return;
+      }
+      const line = cand.candidate || "";
+      const isRelay = cand.type === "relay" || /\btyp\s+relay\b/i.test(line);
+      if (isRelay) {
+        const elapsedMs = Date.now() - startedAt;
+        const relayUrl = cand.url || undefined;
+        finish({
+          ok: true,
+          elapsedMs,
+          relayCandidate: line,
+          relayUrl,
+          errors: [...errors],
+          summary: `TURN relay reachable (${elapsedMs} ms)${
+            relayUrl ? ` via ${relayUrl}` : ""
+          }`,
+        });
+      }
+    };
+
+    pc.onicegatheringstatechange = () => {
+      if (pc.iceGatheringState === "complete" && !settled) {
+        failWithErrors(
+          "No TURN relay candidate gathered (check credentials, port, or firewall)."
+        );
+      }
+    };
+
+    void (async () => {
+      try {
+        pc.createDataChannel("moduleth-turn-probe");
+        const offer = await pc.createOffer();
+        await pc.setLocalDescription(offer);
+      } catch (err) {
+        finish({
+          ok: false,
+          elapsedMs: Date.now() - startedAt,
+          errors: [...errors],
+          summary: `TURN probe error: ${(err as Error).message}`,
+        });
+      }
+    })();
+  });
+}
+
 export async function fetchRemoteTurnServers(
   url: string | undefined,
   timeoutMs = 4000
