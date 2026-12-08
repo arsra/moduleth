@@ -949,7 +949,7 @@ export async function deployModulethSuite(
           historyMode: "p2p-sync",
           maxMessages: 200,
           welcomeBanner:
-            "Serverless SSTORE2 P2P room — messages are verified locally via WebCrypto P-256 & EIP-712 wallet delegations.",
+            "Serverless SSTORE2 P2P room — messages are verified locally via WebCrypto P-256 & optional EIP-712 wallet delegation.",
         }),
         extensionData: "0x",
       },
@@ -1001,7 +1001,7 @@ export async function deployModulethSuite(
             historyMode: "p2p-sync",
             maxMessages: 200,
             welcomeBanner:
-              "Collaborative Workspace Chat — signed locally via WebCrypto P-256 & EIP-712 wallet delegations.",
+              "Collaborative Workspace Chat — signed locally via WebCrypto P-256 & optional EIP-712 wallet delegation.",
           }),
           extensionData: "0x",
         },
