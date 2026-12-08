@@ -5,10 +5,14 @@ import {
   DOCS_GENESIS_BYTES,
   applyToolbarAction,
   countWords,
+  isValidDocsDoc,
   parseInlineTokens,
   parseMarkdownBlocks,
   readDocText,
+  readLastEditor,
   remapSelectionWithCrdtCursors,
+  resolveDocsDocId,
+  resolveDocsWritePolicy,
   spliceDocField,
   toggleChecklistLine,
   type DocsConfig,
@@ -285,7 +289,15 @@ function DocsView({
   handle: CrdtDocHandle<SharedDocsDoc>;
   transport?: TransportService;
 }) {
-  const readOnly = Boolean(ctx.config.readOnly);
+  const [, bumpIdentity] = useState(0);
+  const writePolicy = resolveDocsWritePolicy(ctx.config, ctx.boot.owner);
+  const linkedWallet = ctx.identity.delegation?.wallet.toLowerCase();
+  const isOwner =
+    Boolean(linkedWallet) && linkedWallet === ctx.boot.owner.toLowerCase();
+  const policyBlocked =
+    (writePolicy === "wallet-required" && !linkedWallet) ||
+    (writePolicy === "owner-only" && !isOwner);
+  const readOnly = Boolean(ctx.config.readOnly) || policyBlocked;
   const initialMode: DocsViewMode = readOnly
     ? "preview"
     : ctx.config.defaultMode === "edit" ||
@@ -302,7 +314,7 @@ function DocsView({
     readDocText(handle.getDoc(), "content")
   );
   const [lastEditor, setLastEditor] = useState<string>(
-    () => handle.getDoc().lastEditor || ""
+    () => readLastEditor(handle.getDoc())
   );
   const [transportStatus, setTransportStatus] = useState<TransportStatus | null>(
     () => (transport ? transport.getStatus() : null)
@@ -340,14 +352,18 @@ function DocsView({
 
       setTitle(nextTitle);
       setContent(nextContent);
-      setLastEditor(typeof doc.lastEditor === "string" ? doc.lastEditor : "");
+      setLastEditor(readLastEditor(doc));
     });
     const unsubTransport = transport?.onStatusChange(setTransportStatus);
+    const unsubIdentity = ctx.identity.onChange(() =>
+      bumpIdentity((n) => n + 1)
+    );
     return () => {
       unsubDoc();
       unsubTransport?.();
+      unsubIdentity();
     };
-  }, [handle, transport]);
+  }, [handle, transport, ctx.identity]);
 
   function commitField(field: "title" | "content", nextVal: string) {
     if (readOnly) return;
@@ -702,15 +718,22 @@ function DocsView({
 }
 
 let activeDocsHandle: CrdtDocHandle<SharedDocsDoc> | null = null;
+let activeDocsKey = "";
 
 const docsModule: ModuleDefinition<DocsConfig> = {
   id: "official/docs",
   async setup(ctx) {
-    if (!activeDocsHandle) {
+    const docId = resolveDocsDocId(ctx.config);
+    const writePolicy = resolveDocsWritePolicy(ctx.config, ctx.boot.owner);
+    const nextKey = `${docId}:${writePolicy}`;
+    if (!activeDocsHandle || activeDocsKey !== nextKey) {
       const crdt = await ctx.services.waitFor<CrdtService>("crdt", 15_000);
-      activeDocsHandle = await crdt.openDocument<SharedDocsDoc>("docs", {
+      activeDocsHandle = await crdt.openDocument<SharedDocsDoc>(docId, {
         genesisBytes: DOCS_GENESIS_BYTES,
+        validator: isValidDocsDoc,
+        writePolicy,
       });
+      activeDocsKey = nextKey;
     }
   },
   slots: {

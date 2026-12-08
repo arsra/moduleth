@@ -57,11 +57,13 @@ import {
   encodeValidateComposition,
 } from "../src/admin-abi.ts";
 import { ensureWalletChain } from "../src/chain-switch.ts";
+import * as Automerge from "@automerge/automerge/slim";
 import {
   AUTOMERGE_WASM_CDN_URLS,
   AUTOMERGE_WASM_GATEWAY_URL,
   AUTOMERGE_WASM_ROUTE,
   AUTOMERGE_WASM_SHA256,
+  MAX_CRDT_FRAME_BYTES,
   computeSha256Hex,
   createCrdtService,
   createMemoryCrdtPersistence,
@@ -76,9 +78,13 @@ import {
   WHITEBOARD_GENESIS_BYTES,
   addStrokeToDoc,
   clearWhiteboardDoc,
+  decodeStrokePoints,
+  encodeStrokePoints,
   eraseStrokeById,
   getOrderedStrokes,
   hitTestStroke,
+  isValidWhiteboardDoc,
+  resolveWhiteboardDocId,
   undoLastAuthorStroke,
   type WhiteboardDoc,
 } from "../src/whiteboard-model.ts";
@@ -87,11 +93,14 @@ import {
   applyToolbarAction,
   computeTextSplice,
   countWords,
+  isValidDocsDoc,
   parseInlineTokens,
   parseMarkdownBlocks,
   readDocText,
+  readLastEditor,
   remapCursorAfterRemoteDiff,
   remapSelectionWithCrdtCursors,
+  resolveDocsDocId,
   sanitizeMarkdownUrl,
   spliceDocField,
   toggleChecklistLine,
@@ -1093,7 +1102,7 @@ assert.equal(
 assert.deepEqual(
   resolveAutomergeWasmCandidates({
     __MODULETH_BLOB_ASSETS__: {
-      "vendor/automerge@2.js": "blob:null/automerge-js-only",
+      "vendor/automerge@3.js": "blob:null/automerge-js-only",
     },
   }),
   [...AUTOMERGE_WASM_CDN_URLS]
@@ -2059,6 +2068,574 @@ assert.equal(sanitizeMarkdownUrl("data:text/html,<script>alert(1)</script>"), nu
   svcBob.destroy();
 }
 
+/*//////////////////////////////////////////////////////////////
+      8. AUTOMERGE NEXT / STORAGE / P2P WRITE-AUTH HARDENING
+//////////////////////////////////////////////////////////////*/
+
+// 8a. Binary Float32 Uint8Array stroke coordinates (1 scalar op instead of 2N RGA list ops) + clock-skew-safe Clear
+{
+  const pts = [10.4, 20.8, 145.2, 310.6, 400.0, 512.9];
+  const packed = encodeStrokePoints(pts);
+  assert(packed instanceof Uint8Array);
+  assert.equal(packed.byteLength, pts.length * 4);
+  assert.deepEqual(decodeStrokePoints(packed), pts);
+
+  const wbMesh = createInMemoryMesh("moduleth:31337:wb-binary-skew");
+  const pA = wbMesh.connectPeer("wb-skew-a");
+  const pB = wbMesh.connectPeer("wb-skew-b");
+  const sA = createCrdtService({
+    transport: pA,
+    persistence: createMemoryCrdtPersistence(),
+    wasmInput: wasmBytes,
+    syncThrottleMs: 0,
+  });
+  const sB = createCrdtService({
+    transport: pB,
+    persistence: createMemoryCrdtPersistence(),
+    wasmInput: wasmBytes,
+    syncThrottleMs: 0,
+  });
+
+  const hA = await sA.openDocument<WhiteboardDoc>("whiteboard", {
+    genesisBytes: WHITEBOARD_GENESIS_BYTES,
+    validator: isValidWhiteboardDoc,
+  });
+  const hB = await sB.openDocument<WhiteboardDoc>("whiteboard", {
+    genesisBytes: WHITEBOARD_GENESIS_BYTES,
+    validator: isValidWhiteboardDoc,
+  });
+
+  // Draw a 100-point pen curve (200 numbers) -> verify stored as Uint8Array scalar with < 20 total CRDT ops!
+  const longCurve = Array.from({ length: 200 }, (_, i) => i * 3.1);
+  addStrokeToDoc(hA, {
+    id: "curve-1",
+    kind: "pen",
+    color: "#5b8cff",
+    width: 4,
+    points: longCurve,
+    authorKey: "pub-a",
+    authorLabel: "alice",
+    createdAt: 50_000,
+  });
+  assert(hA.getDoc().strokes["curve-1"].points instanceof Uint8Array);
+  const docStats = Automerge.stats(hA.getDoc() as Automerge.Doc<WhiteboardDoc>);
+  assert(
+    docStats.numOps < 25,
+    `Expected binary Uint8Array stroke points to stay < 25 CRDT ops, got ${docStats.numOps}`
+  );
+
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(getOrderedStrokes(hB.getDoc()).length, 1);
+
+  // Alice clears board; Bob's clock is 60s behind (`createdAt: 1_000`) and draws immediately after clear
+  clearWhiteboardDoc(hA);
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(getOrderedStrokes(hB.getDoc()).length, 0);
+
+  addStrokeToDoc(hB, {
+    id: "post-clear-skewed",
+    kind: "rect",
+    color: "#4ade80",
+    width: 3,
+    points: [10, 10, 80, 80],
+    authorKey: "pub-b",
+    authorLabel: "bob",
+    createdAt: 1_000,
+  });
+  await new Promise((r) => setTimeout(r, 30));
+  assert.deepEqual(
+    getOrderedStrokes(hA.getDoc()).map((s) => s.id),
+    ["post-clear-skewed"],
+    "Post-clear stroke from clock-skewed peer must remain visible"
+  );
+
+  sA.destroy();
+  sB.destroy();
+}
+
+// 8b. Multi-line `Automerge.updateText` merge + atomic `ImmutableString` `lastEditor`
+{
+  const baseLines = "Buy milk\nShip contracts\nWrite docs";
+  let dAlice = Automerge.load<SharedDocsDoc>(DOCS_GENESIS_BYTES);
+  dAlice = Automerge.change(dAlice, (d) => {
+    spliceDocField(d, "content", baseLines, "alice");
+  });
+  let dBob = Automerge.merge(
+    Automerge.load<SharedDocsDoc>(DOCS_GENESIS_BYTES),
+    Automerge.clone(dAlice)
+  );
+
+  // Alice prefixes all 3 lines with "- [ ] " via toolbar while Bob concurrently edits line 2
+  const { nextText: checklistLines } = applyToolbarAction(
+    baseLines,
+    0,
+    baseLines.length,
+    "checklist"
+  );
+  dAlice = Automerge.change(dAlice, (d) => {
+    spliceDocField(d, "content", checklistLines, "alice");
+  });
+  dBob = Automerge.change(dBob, (d) => {
+    spliceDocField(
+      d,
+      "content",
+      "Buy milk\nShip frozen contracts\nWrite docs",
+      "bob"
+    );
+  });
+
+  const merged = Automerge.merge(Automerge.clone(dAlice), Automerge.clone(dBob));
+  assert.equal(
+    readDocText(merged, "content"),
+    "- [ ] Buy milk\n- [ ] Ship frozen contracts\n- [ ] Write docs"
+  );
+  assert(["alice", "bob"].includes(readLastEditor(merged)));
+  assert(Automerge.isImmutableString(merged.lastEditor));
+}
+
+// 8c. Multi-tab offline chunked persistence + compaction (zero clobber) & zero-socket BroadcastChannel live tab sync
+{
+  const sharedTabStorage = createMemoryCrdtPersistence();
+  const offlineTabMesh = createInMemoryMesh("moduleth:31337:multi-tab-offline");
+
+  // Tab 1 and Tab 2 open the same storage concurrently while completely offline (no BroadcastChannel)
+  const tab1Svc = createCrdtService({
+    transport: offlineTabMesh.connectPeer("tab-1", { startOnline: false }),
+    persistence: sharedTabStorage,
+    wasmInput: wasmBytes,
+    persistDebounceMs: 0,
+    enableBroadcastChannel: false,
+  });
+  const tab2Svc = createCrdtService({
+    transport: offlineTabMesh.connectPeer("tab-2", { startOnline: false }),
+    persistence: sharedTabStorage,
+    wasmInput: wasmBytes,
+    persistDebounceMs: 0,
+    enableBroadcastChannel: false,
+  });
+
+  const t1Doc = await tab1Svc.openDocument<SharedDocsDoc>("docs", {
+    genesisBytes: DOCS_GENESIS_BYTES,
+  });
+  const t2Doc = await tab2Svc.openDocument<SharedDocsDoc>("docs", {
+    genesisBytes: DOCS_GENESIS_BYTES,
+  });
+
+  // Tab 1 writes 26 incremental edits (crossing COMPACT_INCREMENTAL_THRESHOLD=24) while Tab 2 writes to title!
+  t2Doc.change((d) => {
+    spliceDocField(d, "title", "Tab 2 Offline Title", "tab2");
+  });
+  await t2Doc.flushPersistence();
+
+  let running = "";
+  for (let i = 1; i <= 24; i++) {
+    running += `word${i} `;
+    const snap = running.trim();
+    t1Doc.change((d) => {
+      spliceDocField(d, "content", snap, "tab1");
+    });
+  }
+  await t1Doc.flushPersistence();
+
+  const storedAfterCompact = await sharedTabStorage.loadChunks!("docs");
+  assert.equal(
+    storedAfterCompact.length,
+    1,
+    "Expected compaction at 24 incremental chunks into 1 merged snapshot chunk"
+  );
+  assert.equal(storedAfterCompact[0].kind, "snapshot");
+
+  // Two additional post-compaction edits append 2 incremental chunks on top of the compacted snapshot
+  for (let i = 25; i <= 26; i++) {
+    running += `word${i} `;
+    const snap = running.trim();
+    t1Doc.change((d) => {
+      spliceDocField(d, "content", snap, "tab1");
+    });
+  }
+  await t1Doc.flushPersistence();
+  assert.equal((await sharedTabStorage.loadChunks!("docs")).length, 3);
+
+  // Tab 3 reloads from shared storage -> preserves BOTH Tab 1's compacted content AND Tab 2's concurrent title!
+  const tab3Svc = createCrdtService({
+    transport: offlineTabMesh.connectPeer("tab-3", { startOnline: false }),
+    persistence: sharedTabStorage,
+    wasmInput: wasmBytes,
+    enableBroadcastChannel: false,
+  });
+  const t3Doc = await tab3Svc.openDocument<SharedDocsDoc>("docs", {
+    genesisBytes: DOCS_GENESIS_BYTES,
+  });
+  assert.equal(readDocText(t3Doc.getDoc(), "title"), "Tab 2 Offline Title");
+  assert.equal(readDocText(t3Doc.getDoc(), "content"), running.trim());
+
+  tab1Svc.destroy();
+  tab2Svc.destroy();
+  tab3Svc.destroy();
+
+  // Zero-socket BroadcastChannel live sync across two gated/offline same-origin tabs
+  const bcKey = `moduleth-crdt:31337:bc-test-${Date.now()}`;
+  const liveTabA = createCrdtService({
+    transport: offlineTabMesh.connectPeer("bc-a", { startOnline: false }),
+    persistence: createMemoryCrdtPersistence(),
+    dbKey: bcKey,
+    wasmInput: wasmBytes,
+    enableBroadcastChannel: true,
+  });
+  const liveTabB = createCrdtService({
+    transport: offlineTabMesh.connectPeer("bc-b", { startOnline: false }),
+    persistence: createMemoryCrdtPersistence(),
+    dbKey: bcKey,
+    wasmInput: wasmBytes,
+    enableBroadcastChannel: true,
+  });
+
+  const bcDocA = await liveTabA.openDocument<SharedDocsDoc>("docs", {
+    genesisBytes: DOCS_GENESIS_BYTES,
+  });
+  const bcDocB = await liveTabB.openDocument<SharedDocsDoc>("docs", {
+    genesisBytes: DOCS_GENESIS_BYTES,
+  });
+
+  bcDocA.change((d) => {
+    spliceDocField(d, "content", "Synced across gated tabs with 0 WebRTC peers!", "alice");
+  });
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(
+    readDocText(bcDocB.getDoc(), "content"),
+    "Synced across gated tabs with 0 WebRTC peers!"
+  );
+
+  liveTabA.destroy();
+  liveTabB.destroy();
+}
+
+// 8d. Malformed frame rejection, schema validator guard, `wallet-required` & `owner-only` P2P write auth (with offline guest relaying!)
+{
+  // Oversized frame > MAX_CRDT_FRAME_BYTES rejected by decodeCrdtFrame
+  const oversized = new Uint8Array(MAX_CRDT_FRAME_BYTES + 16);
+  oversized[0] = 0x01;
+  oversized[1] = 4;
+  assert.equal(decodeCrdtFrame(oversized), null);
+
+  // Second non-owner linked wallet for authorization checks
+  const nonOwnerWalletPk =
+    "0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d";
+  const nonOwnerWalletIdentity = await createNodeTestIdentity(
+    APP_ADDR,
+    31337,
+    nonOwnerWalletPk
+  );
+
+  // --- `wallet-required` (`readOnlyForGuests: true`) test ---
+  const walletMesh = createInMemoryMesh("moduleth:31337:wallet-policy");
+  const wPeerOwner = walletMesh.connectPeer("wp-owner");
+  const wPeerGuest = walletMesh.connectPeer("wp-guest");
+  const wPeerRogueGuest = walletMesh.connectPeer("wp-rogue-guest");
+
+  const wSvcOwner = createCrdtService({
+    transport: wPeerOwner,
+    persistence: createMemoryCrdtPersistence(),
+    wasmInput: wasmBytes,
+    identity: aliceWalletIdentity,
+    appOwner: ownerAccount.address,
+    syncThrottleMs: 0,
+  });
+  const wSvcGuest = createCrdtService({
+    transport: wPeerGuest,
+    persistence: createMemoryCrdtPersistence(),
+    wasmInput: wasmBytes,
+    identity: bobGuestIdentity,
+    appOwner: ownerAccount.address,
+    syncThrottleMs: 0,
+  });
+  // Rogue client runs `writePolicy: "anyone"` locally to bypass UI/local check and transmit unauthorized CRDT edits
+  const wSvcRogue = createCrdtService({
+    transport: wPeerRogueGuest,
+    persistence: createMemoryCrdtPersistence(),
+    wasmInput: wasmBytes,
+    identity: bobGuestIdentity,
+    appOwner: ownerAccount.address,
+    syncThrottleMs: 0,
+  });
+
+  const wDocOwner = await wSvcOwner.openDocument<WhiteboardDoc>("whiteboard", {
+    genesisBytes: WHITEBOARD_GENESIS_BYTES,
+    validator: isValidWhiteboardDoc,
+    writePolicy: "wallet-required",
+  });
+  const wDocGuest = await wSvcGuest.openDocument<WhiteboardDoc>("whiteboard", {
+    genesisBytes: WHITEBOARD_GENESIS_BYTES,
+    validator: isValidWhiteboardDoc,
+    writePolicy: "wallet-required",
+  });
+  const wDocRogue = await wSvcRogue.openDocument<WhiteboardDoc>("whiteboard", {
+    genesisBytes: WHITEBOARD_GENESIS_BYTES,
+    writePolicy: "anyone",
+  });
+  await new Promise((r) => setTimeout(r, 40));
+
+  // Unlinked guest cannot call `.change()` locally on a wallet-required handle
+  assert.throws(
+    () =>
+      addStrokeToDoc(wDocGuest, {
+        id: "guest-local-blocked",
+        kind: "line",
+        color: "#fff",
+        width: 2,
+        points: [0, 0, 10, 10],
+        authorKey: "g",
+        authorLabel: "g",
+      }),
+    /wallet-required/
+  );
+
+  // Linked wallet draws -> unlinked guest viewer STILL receives live stroke in real time!
+  addStrokeToDoc(wDocOwner, {
+    id: "verified-wallet-stroke",
+    kind: "rect",
+    color: "#5b8cff",
+    width: 4,
+    points: [10, 10, 50, 50],
+    authorKey: aliceWalletIdentity.sessionPubKey,
+    authorLabel: aliceWalletIdentity.getDisplayName(),
+  });
+  await new Promise((r) => setTimeout(r, 50));
+  assert.deepEqual(
+    getOrderedStrokes(wDocGuest.getDoc()).map((s) => s.id),
+    ["verified-wallet-stroke"]
+  );
+  assert(
+    wDocOwner.getSyncStatus().syncedPeerIds.includes("wp-guest"),
+    "hasOurChanges must mark wp-guest synced after round-trip confirmation"
+  );
+
+  // Rogue unlinked guest sends malformed frame + valid Automerge mutation over the wire -> BOTH rejected!
+  const rawSyncAttack = wPeerRogueGuest.createChannel<Uint8Array>("am-sync");
+  await rawSyncAttack.send(
+    encodeCrdtSyncFrame("whiteboard", new Uint8Array([0xff, 0x00, 0x99]))
+  );
+  addStrokeToDoc(wDocRogue, {
+    id: "rogue-guest-stroke",
+    kind: "pen",
+    color: "#ff0000",
+    width: 8,
+    points: [0, 0, 99, 99],
+    authorKey: "rogue",
+    authorLabel: "rogue",
+  });
+  await wDocRogue.syncNow();
+  await new Promise((r) => setTimeout(r, 50));
+
+  assert.deepEqual(
+    getOrderedStrokes(wDocOwner.getDoc()).map((s) => s.id),
+    ["verified-wallet-stroke"],
+    "Unauthenticated guest sync changes must be rejected on wallet-required doc"
+  );
+  assert.deepEqual(
+    getOrderedStrokes(wDocGuest.getDoc()).map((s) => s.id),
+    ["verified-wallet-stroke"]
+  );
+
+  wSvcOwner.destroy();
+  wSvcGuest.destroy();
+  wSvcRogue.destroy();
+
+  // --- `owner-only` (`readOnly: true`) + offline guest-to-guest relay + schema validator test ---
+  const ownerMesh = createInMemoryMesh("moduleth:31337:owner-only-relay");
+  const oPeerOwner = ownerMesh.connectPeer("oo-owner");
+  const oPeerRelayerGuest = ownerMesh.connectPeer("oo-relayer-guest");
+
+  const oSvcOwner = createCrdtService({
+    transport: oPeerOwner,
+    persistence: createMemoryCrdtPersistence(),
+    wasmInput: wasmBytes,
+    identity: aliceWalletIdentity,
+    appOwner: ownerAccount.address,
+    syncThrottleMs: 0,
+  });
+  const oSvcRelayer = createCrdtService({
+    transport: oPeerRelayerGuest,
+    persistence: createMemoryCrdtPersistence(),
+    wasmInput: wasmBytes,
+    identity: bobGuestIdentity,
+    appOwner: ownerAccount.address,
+    syncThrottleMs: 0,
+  });
+
+  const oDocOwner = await oSvcOwner.openDocument<SharedDocsDoc>("docs", {
+    genesisBytes: DOCS_GENESIS_BYTES,
+    validator: isValidDocsDoc,
+    writePolicy: "owner-only",
+  });
+  const oDocRelayer = await oSvcRelayer.openDocument<SharedDocsDoc>("docs", {
+    genesisBytes: DOCS_GENESIS_BYTES,
+    validator: isValidDocsDoc,
+    writePolicy: "owner-only",
+  });
+  await new Promise((r) => setTimeout(r, 40));
+
+  // Owner publishes canonical doc -> Guest A (relayer) receives doc + owner's EIP-712 head attestation
+  oDocOwner.change((d) => {
+    spliceDocField(
+      d,
+      "content",
+      "# Canonical Manifesto\nVerified by owner SHA-256 heads.",
+      "owner"
+    );
+  });
+  await new Promise((r) => setTimeout(r, 60));
+  assert.equal(
+    readDocText(oDocRelayer.getDoc(), "content"),
+    "# Canonical Manifesto\nVerified by owner SHA-256 heads."
+  );
+
+  // Owner goes COMPLETELY OFFLINE! Late Guest B joins and syncs from Guest A!
+  oPeerOwner.goOffline();
+  const oPeerLateViewer = ownerMesh.connectPeer("oo-late-viewer");
+  const oSvcLateViewer = createCrdtService({
+    transport: oPeerLateViewer,
+    persistence: createMemoryCrdtPersistence(),
+    wasmInput: wasmBytes,
+    identity: bobGuestIdentity,
+    appOwner: ownerAccount.address,
+    syncThrottleMs: 0,
+  });
+  const oDocLateViewer = await oSvcLateViewer.openDocument<SharedDocsDoc>("docs", {
+    genesisBytes: DOCS_GENESIS_BYTES,
+    validator: isValidDocsDoc,
+    writePolicy: "owner-only",
+  });
+  await new Promise((r) => setTimeout(r, 60));
+  assert.equal(
+    readDocText(oDocLateViewer.getDoc(), "content"),
+    "# Canonical Manifesto\nVerified by owner SHA-256 heads.",
+    "Late viewer must verify and accept owner-attested heads relayed by an offline-owner guest"
+  );
+
+  // Non-owner linked wallet tries to push unauthorized edits onto `owner-only` doc -> REJECTED!
+  const oPeerRogueWallet = ownerMesh.connectPeer("oo-rogue-wallet");
+  const oSvcRogueWallet = createCrdtService({
+    transport: oPeerRogueWallet,
+    persistence: createMemoryCrdtPersistence(),
+    wasmInput: wasmBytes,
+    identity: nonOwnerWalletIdentity,
+    appOwner: ownerAccount.address,
+    syncThrottleMs: 0,
+  });
+  const oDocRogueWallet = await oSvcRogueWallet.openDocument<SharedDocsDoc>("docs", {
+    genesisBytes: DOCS_GENESIS_BYTES,
+    writePolicy: "anyone",
+  });
+  await new Promise((r) => setTimeout(r, 40));
+  oDocRogueWallet.change((d) => {
+    spliceDocField(d, "content", "VANDALIZED BY NON-OWNER WALLET", "attacker");
+  });
+  await oDocRogueWallet.syncNow();
+  await new Promise((r) => setTimeout(r, 60));
+
+  assert.equal(
+    readDocText(oDocLateViewer.getDoc(), "content"),
+    "# Canonical Manifesto\nVerified by owner SHA-256 heads.",
+    "Non-owner wallet edits must be rejected on owner-only CRDT doc"
+  );
+
+  // Structural validator test: even in `anyone` mode, schema-corrupting op (`content = 999`) is rejected!
+  const valMesh = createInMemoryMesh("moduleth:31337:validator-guard");
+  const vHonest = createCrdtService({
+    transport: valMesh.connectPeer("v-honest"),
+    persistence: createMemoryCrdtPersistence(),
+    wasmInput: wasmBytes,
+    syncThrottleMs: 0,
+  });
+  const vCorrupt = createCrdtService({
+    transport: valMesh.connectPeer("v-corrupt"),
+    persistence: createMemoryCrdtPersistence(),
+    wasmInput: wasmBytes,
+    syncThrottleMs: 0,
+  });
+  const hHonest = await vHonest.openDocument<SharedDocsDoc>("docs", {
+    genesisBytes: DOCS_GENESIS_BYTES,
+    validator: isValidDocsDoc,
+  });
+  const hCorrupt = await vCorrupt.openDocument<Record<string, unknown>>("docs", {
+    genesisBytes: DOCS_GENESIS_BYTES,
+  });
+  hHonest.change((d) => {
+    spliceDocField(d, "content", "Safe text", "honest");
+  });
+  await new Promise((r) => setTimeout(r, 30));
+  hCorrupt.change((d) => {
+    d.content = 99999; // Schema-corrupting mutation
+  });
+  await hCorrupt.syncNow();
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(readDocText(hHonest.getDoc(), "content"), "Safe text");
+
+  oSvcOwner.destroy();
+  oSvcRelayer.destroy();
+  oSvcLateViewer.destroy();
+  oSvcRogueWallet.destroy();
+  vHonest.destroy();
+  vCorrupt.destroy();
+}
+
+// 8e. Cookbook deterministic schema `migrations` + `epoch` docId namespace rotation
+{
+  let migDoc = Automerge.load<
+    SharedDocsDoc & { pinnedBanner?: Automerge.ImmutableString }
+  >(DOCS_GENESIS_BYTES, { actor: "00000000000000000000000000000099" });
+  migDoc = Automerge.change(migDoc, { message: "migrate v1->v2", time: 0 }, (d) => {
+    d.schemaVersion = 2;
+    d.pinnedBanner = new Automerge.ImmutableString("Welcome");
+  });
+  const v1ToV2Migration = Automerge.getLastLocalChange(migDoc)!;
+  assert(v1ToV2Migration instanceof Uint8Array);
+
+  const migMesh = createInMemoryMesh("moduleth:31337:migrations");
+  const svcV1 = createCrdtService({
+    transport: migMesh.connectPeer("peer-v1", { startOnline: false }),
+    persistence: createMemoryCrdtPersistence(),
+    wasmInput: wasmBytes,
+    syncThrottleMs: 0,
+  });
+  const svcV2 = createCrdtService({
+    transport: migMesh.connectPeer("peer-v2", { startOnline: false }),
+    persistence: createMemoryCrdtPersistence(),
+    wasmInput: wasmBytes,
+    syncThrottleMs: 0,
+  });
+
+  // Offline v1 peer (e.g. standalone app.html) and offline v2 peer (with migration) edit independently, then merge!
+  const docV1 = await svcV1.openDocument<SharedDocsDoc>("docs", {
+    genesisBytes: DOCS_GENESIS_BYTES,
+  });
+  const docV2 = await svcV2.openDocument<
+    SharedDocsDoc & { pinnedBanner?: Automerge.ImmutableString }
+  >("docs", {
+    genesisBytes: DOCS_GENESIS_BYTES,
+    migrations: [v1ToV2Migration],
+  });
+  assert.equal(docV2.getDoc().schemaVersion, 2);
+  assert.equal(String(docV2.getDoc().pinnedBanner), "Welcome");
+
+  docV1.change((d) => {
+    spliceDocField(d, "title", "Written from v1 standalone", "v1");
+  });
+  docV2.change((d) => {
+    spliceDocField(d, "content", "Written from v2 gateway", "v2");
+  });
+
+  await svcV1.destroy();
+  await svcV2.destroy();
+
+  assert.equal(resolveDocsDocId({}), "docs");
+  assert.equal(resolveDocsDocId({ epoch: 1 }), "docs");
+  assert.equal(resolveDocsDocId({ epoch: 2 }), "docs:v2");
+  assert.equal(resolveWhiteboardDocId({}), "whiteboard");
+  assert.equal(resolveWhiteboardDocId({ epoch: 3 }), "whiteboard:v3");
+}
+
 console.log(
-  "modules unit tests (trystero + chat + admin + automerge WASM/whiteboard/docs + rpc failover + board ABI) passed"
+  "modules unit tests (trystero + chat + admin + automerge v3/storage/auth/whiteboard/docs + rpc failover + board ABI) passed"
 );

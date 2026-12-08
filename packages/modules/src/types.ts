@@ -82,12 +82,35 @@ export interface TransportService {
   createChannel<T extends DataPayload = DataPayload>(name: string): TransportChannel<T>;
 }
 
-export type CrdtChangeSource = "local" | "remote" | "storage";
+export type CrdtChangeSource = "local" | "remote" | "storage" | "tab";
+
+export type CrdtWritePolicy = "anyone" | "wallet-required" | "owner-only";
+
+export interface CrdtStoredChunk {
+  key: string;
+  kind: "snapshot" | "incremental";
+  binary: Uint8Array;
+}
 
 export interface CrdtPersistenceAdapter {
   load(docId: string): Promise<Uint8Array | null>;
   save(docId: string, binary: Uint8Array): Promise<void>;
   clear(docId: string): Promise<void>;
+  loadChunks?(docId: string): Promise<CrdtStoredChunk[]>;
+  saveIncrementalChunk?(
+    docId: string,
+    chunkKey: string,
+    binary: Uint8Array
+  ): Promise<void>;
+  compactChunks?(
+    docId: string,
+    snapshotKey: string,
+    snapshotBinary: Uint8Array,
+    replacedKeys: readonly string[]
+  ): Promise<void>;
+  loadMeta?(key: string): Promise<string | null>;
+  saveMeta?(key: string, value: string): Promise<void>;
+  clearMeta?(key: string): Promise<void>;
 }
 
 export interface CrdtDocSyncStatus {
@@ -96,6 +119,7 @@ export interface CrdtDocSyncStatus {
   syncedPeerIds: string[];
   persistedBytes: number;
   lastUpdatedAt: number | null;
+  writePolicy: CrdtWritePolicy;
 }
 
 export interface OpenCrdtDocumentOptions<
@@ -103,13 +127,26 @@ export interface OpenCrdtDocumentOptions<
 > {
   /**
    * Pre-serialized initial Automerge document bytes (Automerge Cookbook shared-ancestry pattern).
-   * Required whenever offline peers collaborate on nested maps, lists, or `Automerge.Text`.
+   * Required whenever offline peers collaborate on nested maps, lists, or collaborative text.
    */
   genesisBytes?: Uint8Array;
+  /**
+   * Optional deterministic pre-serialized Automerge change arrays applied idempotently after genesis/load
+   * (Automerge Cookbook schema migration pattern so mixed v1/v2 peers preserve shared root ancestry).
+   */
+  migrations?: readonly Uint8Array[];
   /**
    * Optional single-peer fallback initializer run only when no persisted snapshot or `genesisBytes` exists.
    */
   init?: (draft: T) => void;
+  /**
+   * Optional structural validator run before accepting remote sync mutations.
+   */
+  validator?: (doc: T) => boolean;
+  /**
+   * Wire-level P2P write authorization policy enforced on inbound sync mutations (default: "anyone").
+   */
+  writePolicy?: CrdtWritePolicy;
   persistence?: "indexeddb" | "memory";
 }
 

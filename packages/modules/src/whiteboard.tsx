@@ -8,6 +8,9 @@ import {
   eraseStrokeById,
   getOrderedStrokes,
   hitTestStroke,
+  isValidWhiteboardDoc,
+  resolveWhiteboardDocId,
+  resolveWhiteboardWritePolicy,
   undoLastAuthorStroke,
   type WhiteboardConfig,
   type WhiteboardDoc,
@@ -152,8 +155,13 @@ function WhiteboardView({
   const sizeRef = useRef<{ w: number; h: number }>({ w: 960, h: 600 });
 
   const showGrid = ctx.config.showGrid !== false;
+  const writePolicy = resolveWhiteboardWritePolicy(ctx.config);
+  const linkedWallet = ctx.identity.delegation?.wallet.toLowerCase();
+  const isOwner =
+    Boolean(linkedWallet) && linkedWallet === ctx.boot.owner.toLowerCase();
   const readOnly =
-    Boolean(ctx.config.readOnlyForGuests) && !ctx.identity.delegation;
+    (writePolicy === "wallet-required" && !linkedWallet) ||
+    (writePolicy === "owner-only" && !isOwner);
 
   function repaintCanvas(currentStrokes: WhiteboardStroke[]) {
     const canvas = canvasRef.current;
@@ -537,8 +545,17 @@ function WhiteboardView({
             color: "#8fb2ff",
           }}
         >
-          Read-Only Mode for Guests — Link a <code>0x</code> wallet in the top
-          bar to draw on this board.
+          {writePolicy === "owner-only" ? (
+            <>
+              Owner-Only Board — Link the app owner <code>0x</code> wallet in
+              the top bar to draw on this board.
+            </>
+          ) : (
+            <>
+              Read-Only Mode for Guests — Link a <code>0x</code> wallet in the
+              top bar to draw on this board.
+            </>
+          )}
         </div>
       )}
 
@@ -575,15 +592,22 @@ function WhiteboardView({
 }
 
 let activeDocHandle: CrdtDocHandle<WhiteboardDoc> | null = null;
+let activeWhiteboardKey = "";
 
 const whiteboardModule: ModuleDefinition<WhiteboardConfig> = {
   id: "official/whiteboard",
   async setup(ctx) {
-    if (!activeDocHandle) {
+    const docId = resolveWhiteboardDocId(ctx.config);
+    const writePolicy = resolveWhiteboardWritePolicy(ctx.config);
+    const nextKey = `${docId}:${writePolicy}`;
+    if (!activeDocHandle || activeWhiteboardKey !== nextKey) {
       const crdt = await ctx.services.waitFor<CrdtService>("crdt", 15_000);
-      activeDocHandle = await crdt.openDocument<WhiteboardDoc>("whiteboard", {
+      activeDocHandle = await crdt.openDocument<WhiteboardDoc>(docId, {
         genesisBytes: WHITEBOARD_GENESIS_BYTES,
+        validator: isValidWhiteboardDoc,
+        writePolicy,
       });
+      activeWhiteboardKey = nextKey;
     }
   },
   slots: {

@@ -2,7 +2,7 @@
   "id": "official/whiteboard",
   "version": 1,
   "label": "Collaborative Whiteboard",
-  "description": "Multi-peer collaborative canvas (freehand strokes, lines, rectangles, ellipses, per-author undo, and PNG export) backed by an Automerge WASM CRDT document.",
+  "description": "Multi-peer collaborative canvas (freehand strokes, lines, rectangles, ellipses, per-author undo, and PNG export) backed by an Automerge WASM CRDT document with binary Float32 stroke points.",
   "configSchema": {
     "type": "object",
     "properties": {
@@ -37,7 +37,21 @@
         "type": "boolean",
         "default": false,
         "title": "Require Linked 0x Wallet to Draw",
-        "description": "When enabled, unlinked guests can view live collaborative strokes in real time but must link a wallet to draw."
+        "description": "When enabled, unlinked guests can view live collaborative strokes in real time but inbound CRDT writes require a signed EIP-712 wallet delegation."
+      },
+      "writePolicy": {
+        "type": "string",
+        "enum": ["anyone", "wallet-required", "owner-only"],
+        "default": "anyone",
+        "title": "CRDT Write Policy",
+        "description": "Cryptographic P2P write authorization policy enforced on inbound sync mutations."
+      },
+      "epoch": {
+        "type": "integer",
+        "minimum": 1,
+        "default": 1,
+        "title": "Document Epoch",
+        "description": "Increment to rotate to a fresh zero-tombstone CRDT canvas generation across all peers."
       }
     }
   }

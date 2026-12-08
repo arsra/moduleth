@@ -1,4 +1,5 @@
 import * as Automerge from "@automerge/automerge/slim";
+import type { CrdtWritePolicy } from "./types.ts";
 
 export type DocsViewMode = "edit" | "split" | "preview";
 
@@ -7,47 +8,103 @@ export interface DocsConfig {
   defaultTitle?: string;
   placeholder?: string;
   readOnly?: boolean;
+  writePolicy?: CrdtWritePolicy;
+  epoch?: number;
 }
 
 export interface SharedDocsDoc extends Record<string, unknown> {
-  title: Automerge.Text;
-  content: Automerge.Text;
-  updatedAt: number;
-  lastEditor: string;
+  schemaVersion: number;
+  title: string;
+  content: string;
+  lastEditor: Automerge.ImmutableString | string;
 }
 
 /**
- * Pre-serialized Automerge initial document (`{ title: Text(""), content: Text(""), updatedAt: 0, lastEditor: "" }`)
+ * Pre-serialized Automerge 3 initial document
+ * (`{ schemaVersion: 1, title: "", content: "", lastEditor: ImmutableString("") }`)
  * following the official Automerge Cookbook "Setting up an initial document structure" pattern.
  */
 export const DOCS_GENESIS_BYTES = new Uint8Array([
-  133, 111, 74, 131, 76, 209, 187, 217, 0, 169, 1, 1, 16, 194, 230, 195, 243,
-  75, 35, 67, 69, 150, 196, 133, 230, 238, 213, 121, 238, 1, 75, 225, 47, 161,
-  24, 5, 32, 100, 170, 29, 232, 64, 31, 92, 67, 122, 83, 180, 162, 49, 94, 123,
-  209, 226, 120, 113, 178, 156, 103, 106, 232, 131, 7, 1, 2, 3, 2, 19, 2, 35,
-  6, 53, 11, 64, 2, 86, 2, 8, 21, 36, 33, 2, 35, 5, 52, 1, 66, 5, 86, 5, 87, 1,
-  128, 1, 2, 127, 0, 127, 1, 127, 4, 127, 141, 236, 220, 216, 6, 127, 9, 105,
-  110, 105, 116, 32, 100, 111, 99, 115, 127, 0, 127, 7, 124, 7, 99, 111, 110,
-  116, 101, 110, 116, 10, 108, 97, 115, 116, 69, 100, 105, 116, 111, 114, 5,
-  116, 105, 116, 108, 101, 9, 117, 112, 100, 97, 116, 101, 100, 65, 116, 4, 0,
-  2, 2, 126, 125, 2, 4, 124, 4, 1, 4, 1, 124, 0, 6, 0, 20, 0, 4, 0, 0,
+  133, 111, 74, 131, 172, 138, 120, 105, 0, 170, 1, 1, 16, 0, 0, 0, 0, 0, 0, 0,
+  0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 196, 234, 153, 208, 24, 181, 42, 0, 90, 136, 49,
+  53, 91, 192, 183, 48, 164, 45, 65, 71, 202, 51, 169, 101, 1, 102, 224, 219,
+  91, 172, 136, 91, 7, 1, 2, 3, 2, 19, 2, 35, 2, 53, 11, 64, 2, 86, 2, 8, 21,
+  40, 33, 2, 35, 5, 52, 1, 66, 6, 86, 5, 87, 1, 128, 1, 2, 127, 0, 127, 1, 127,
+  4, 127, 0, 127, 9, 105, 110, 105, 116, 32, 100, 111, 99, 115, 127, 0, 127, 7,
+  124, 7, 99, 111, 110, 116, 101, 110, 116, 10, 108, 97, 115, 116, 69, 100, 105,
+  116, 111, 114, 13, 115, 99, 104, 101, 109, 97, 86, 101, 114, 115, 105, 111,
+  110, 5, 116, 105, 116, 108, 101, 4, 0, 124, 3, 1, 125, 1, 4, 127, 4, 2, 1,
+  127, 4, 124, 0, 6, 20, 0, 1, 4, 0, 0,
 ]);
 
 export function initDocsDoc(draft: SharedDocsDoc): void {
-  draft.title = new Automerge.Text("");
-  draft.content = new Automerge.Text("");
-  draft.updatedAt = 0;
-  draft.lastEditor = "";
+  draft.schemaVersion = 1;
+  draft.title = "";
+  draft.content = "";
+  draft.lastEditor = new Automerge.ImmutableString("");
+}
+
+export function readAtomicString(val: unknown): string {
+  if (typeof val === "string") return val;
+  if (Automerge.isImmutableString(val)) return val.toString();
+  return "";
 }
 
 export function readDocText(
   doc: SharedDocsDoc,
   field: "title" | "content"
 ): string {
-  const val = doc[field];
+  const val = doc?.[field];
   if (typeof val === "string") return val;
-  if (val && typeof val.toString === "function") return val.toString();
+  if (val && typeof (val as { toString?: unknown }).toString === "function") {
+    return String(val);
+  }
   return "";
+}
+
+export function readLastEditor(doc: SharedDocsDoc): string {
+  return readAtomicString(doc?.lastEditor);
+}
+
+export function isValidDocsDoc(raw: unknown): raw is SharedDocsDoc {
+  if (!raw || typeof raw !== "object") return false;
+  const d = raw as Record<string, unknown>;
+  if (typeof d.title !== "string" || typeof d.content !== "string") {
+    return false;
+  }
+  if (
+    d.lastEditor !== undefined &&
+    typeof d.lastEditor !== "string" &&
+    !Automerge.isImmutableString(d.lastEditor)
+  ) {
+    return false;
+  }
+  return true;
+}
+
+export function resolveDocsDocId(config?: DocsConfig): string {
+  const ep = Number(config?.epoch);
+  return Number.isInteger(ep) && ep > 1 ? `docs:v${ep}` : "docs";
+}
+
+export function resolveDocsWritePolicy(
+  config?: DocsConfig,
+  appOwner?: string
+): CrdtWritePolicy {
+  if (
+    config?.writePolicy === "owner-only" ||
+    config?.writePolicy === "wallet-required" ||
+    config?.writePolicy === "anyone"
+  ) {
+    return config.writePolicy;
+  }
+  const hasNonZeroOwner =
+    Boolean(appOwner) &&
+    appOwner!.toLowerCase() !== "0x0000000000000000000000000000000000000000";
+  if (config?.readOnly && hasNonZeroOwner) {
+    return "owner-only";
+  }
+  return "anyone";
 }
 
 export interface TextSpliceOp {
@@ -113,8 +170,8 @@ export function computeTextSplice(prev: string, next: string): TextSpliceOp | nu
 }
 
 /**
- * Applies a character-level `Automerge.Text` CRDT splice diff (code-point safe, including emoji)
- * inside an `Automerge.change` callback.
+ * Applies a multi-hunk character-level CRDT text diff via `Automerge.updateText`
+ * inside an `Automerge.change` callback, and stores `lastEditor` as an atomic `ImmutableString`.
  */
 export function spliceDocField(
   draft: SharedDocsDoc,
@@ -122,49 +179,25 @@ export function spliceDocField(
   nextValue: string,
   editorLabel?: string
 ): boolean {
-  let textObj = draft[field];
-  if (!textObj || typeof textObj.insertAt !== "function") {
-    textObj = new Automerge.Text("");
-    draft[field] = textObj;
+  if (typeof draft[field] !== "string") {
+    draft[field] = "";
+  }
+  if (draft[field] === nextValue) {
+    return false;
   }
 
-  const prevChars = Array.from(textObj.toString());
-  const nextChars = Array.from(nextValue);
-
-  let start = 0;
-  const minLen = Math.min(prevChars.length, nextChars.length);
-  while (start < minLen && prevChars[start] === nextChars[start]) {
-    start++;
+  try {
+    Automerge.updateText(
+      draft as unknown as Automerge.Doc<SharedDocsDoc>,
+      [field],
+      nextValue
+    );
+  } catch {
+    draft[field] = nextValue;
   }
 
-  let prevEnd = prevChars.length;
-  let nextEnd = nextChars.length;
-  while (
-    prevEnd > start &&
-    nextEnd > start &&
-    prevChars[prevEnd - 1] === nextChars[nextEnd - 1]
-  ) {
-    prevEnd--;
-    nextEnd--;
-  }
-
-  const deleteCount = prevEnd - start;
-  const inserted = nextChars.slice(start, nextEnd);
-  if (deleteCount === 0 && inserted.length === 0) return false;
-
-  if (deleteCount > 0) {
-    textObj.deleteAt(start, deleteCount);
-  }
-  if (inserted.length > 0) {
-    // Chunk large pastes so `...spread` never hits JS call-stack argument limits
-    const CHUNK = 2048;
-    for (let offset = 0; offset < inserted.length; offset += CHUNK) {
-      textObj.insertAt(start + offset, ...inserted.slice(offset, offset + CHUNK));
-    }
-  }
-
-  if (editorLabel && draft.lastEditor !== editorLabel) {
-    draft.lastEditor = editorLabel;
+  if (editorLabel && readAtomicString(draft.lastEditor) !== editorLabel) {
+    draft.lastEditor = new Automerge.ImmutableString(editorLabel);
   }
   return true;
 }
@@ -199,7 +232,7 @@ export function remapCursorAfterRemoteDiff(
 
 /**
  * Resolves `<textarea>` selection offsets across remote CRDT merges using Automerge's
- * native character-`OpId` cursor API (`Automerge.next.getCursor` / `getCursorPosition`),
+ * native character-`OpId` cursor API (`Automerge.getCursor` / `getCursorPosition`),
  * preserving exact caret placement even across multi-hunk remote sync batches and emoji.
  * Falls back to `remapCursorAfterRemoteDiff` if `prevDoc`/`nextDoc` are non-Automerge mocks.
  */
@@ -223,7 +256,7 @@ export function remapSelectionWithCrdtCursors(
     const mapOffset = (rawPos: number): number => {
       if (prevText.length === 0 || rawPos <= 0) {
         if (prevText.length === 0) return 0;
-        const cur0 = Automerge.next.getCursor(
+        const cur0 = Automerge.getCursor(
           prevDoc as Automerge.Doc<SharedDocsDoc>,
           [field],
           0,
@@ -233,7 +266,7 @@ export function remapSelectionWithCrdtCursors(
           0,
           Math.min(
             nextText.length,
-            Automerge.next.getCursorPosition(
+            Automerge.getCursorPosition(
               nextDoc as Automerge.Doc<SharedDocsDoc>,
               [field],
               cur0
@@ -248,24 +281,24 @@ export function remapSelectionWithCrdtCursors(
           isLowSurrogate(prevText.charCodeAt(prevText.length - 1)) &&
           isHighSurrogate(prevText.charCodeAt(prevText.length - 2));
         const lastCharStart = prevText.length - (endsWithPair ? 2 : 1);
-        const curBefore = Automerge.next.getCursor(
+        const curBefore = Automerge.getCursor(
           prevDoc as Automerge.Doc<SharedDocsDoc>,
           [field],
           lastCharStart,
           "before"
         );
-        const curAfter = Automerge.next.getCursor(
+        const curAfter = Automerge.getCursor(
           prevDoc as Automerge.Doc<SharedDocsDoc>,
           [field],
           lastCharStart,
           "after"
         );
-        const posBefore = Automerge.next.getCursorPosition(
+        const posBefore = Automerge.getCursorPosition(
           nextDoc as Automerge.Doc<SharedDocsDoc>,
           [field],
           curBefore
         );
-        const posAfter = Automerge.next.getCursorPosition(
+        const posAfter = Automerge.getCursorPosition(
           nextDoc as Automerge.Doc<SharedDocsDoc>,
           [field],
           curAfter
@@ -288,13 +321,13 @@ export function remapSelectionWithCrdtCursors(
       ) {
         clamped--;
       }
-      const cur = Automerge.next.getCursor(
+      const cur = Automerge.getCursor(
         prevDoc as Automerge.Doc<SharedDocsDoc>,
         [field],
         clamped,
         "after"
       );
-      const resolved = Automerge.next.getCursorPosition(
+      const resolved = Automerge.getCursorPosition(
         nextDoc as Automerge.Doc<SharedDocsDoc>,
         [field],
         cur

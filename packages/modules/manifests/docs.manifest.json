@@ -2,7 +2,7 @@
   "id": "official/docs",
   "version": 1,
   "label": "Collaborative Docs",
-  "description": "Real-time collaborative Markdown document editor backed by Automerge CRDT character-level splicing, safe zero-dependency preview, interactive checklists, and IndexedDB persistence.",
+  "description": "Real-time collaborative Markdown document editor backed by Automerge next multi-hunk updateText CRDT sync, native OpId cursor remapping, safe zero-dependency preview, and chunked IndexedDB persistence.",
   "configSchema": {
     "type": "object",
     "properties": {
@@ -29,7 +29,21 @@
         "type": "boolean",
         "default": false,
         "title": "Read-Only Preview",
-        "description": "Display the collaborative document in read-only preview mode."
+        "description": "Display the document in read-only preview mode and enforce owner-signed SHA-256 CRDT head attestations on the P2P wire."
+      },
+      "writePolicy": {
+        "type": "string",
+        "enum": ["anyone", "wallet-required", "owner-only"],
+        "default": "anyone",
+        "title": "CRDT Write Policy",
+        "description": "Cryptographic P2P write authorization policy enforced on inbound sync mutations."
+      },
+      "epoch": {
+        "type": "integer",
+        "minimum": 1,
+        "default": 1,
+        "title": "Document Epoch",
+        "description": "Increment to rotate to a fresh zero-tombstone CRDT document generation across all peers."
       }
     }
   }

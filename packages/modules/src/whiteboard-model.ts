@@ -1,4 +1,5 @@
-import type { CrdtDocHandle } from "./types.ts";
+import * as Automerge from "@automerge/automerge/slim";
+import type { CrdtDocHandle, CrdtWritePolicy } from "./types.ts";
 
 export type WhiteboardShapeKind = "pen" | "line" | "rect" | "ellipse";
 export type WhiteboardTool = WhiteboardShapeKind | "eraser";
@@ -9,6 +10,8 @@ export interface WhiteboardConfig {
   defaultStrokeWidth?: number;
   showGrid?: boolean;
   readOnlyForGuests?: boolean;
+  writePolicy?: CrdtWritePolicy;
+  epoch?: number;
 }
 
 export interface WhiteboardStroke {
@@ -22,35 +25,117 @@ export interface WhiteboardStroke {
   createdAt: number;
 }
 
+export interface WhiteboardStoredStroke {
+  id: Automerge.ImmutableString | string;
+  kind: Automerge.ImmutableString | WhiteboardShapeKind;
+  color: Automerge.ImmutableString | string;
+  width: number;
+  points: Uint8Array | number[];
+  authorKey: Automerge.ImmutableString | string;
+  authorLabel: Automerge.ImmutableString | string;
+  createdAt: number;
+}
+
 export interface WhiteboardDoc extends Record<string, unknown> {
-  strokes: Record<string, WhiteboardStroke>;
-  clearedAt: number;
+  schemaVersion: number;
+  strokes: Record<string, WhiteboardStoredStroke>;
 }
 
 /**
- * Pre-serialized Automerge initial document (`{ strokes: {}, clearedAt: 0 }`)
+ * Pre-serialized Automerge 3 initial document (`{ schemaVersion: 1, strokes: {} }`)
  * following the official Automerge Cookbook "Setting up an initial document structure" pattern.
  */
 export const WHITEBOARD_GENESIS_BYTES = new Uint8Array([
-  133, 111, 74, 131, 17, 93, 243, 209, 0, 152, 1, 1, 16, 185, 2, 51, 39, 232,
-  96, 71, 164, 134, 17, 222, 238, 211, 62, 214, 109, 1, 116, 156, 189, 186,
-  191, 62, 158, 153, 185, 142, 79, 111, 255, 45, 241, 107, 150, 226, 89, 74,
-  236, 180, 72, 194, 248, 137, 222, 9, 243, 74, 215, 228, 7, 1, 2, 3, 2, 19, 2,
-  35, 6, 53, 17, 64, 2, 86, 2, 8, 21, 19, 33, 2, 35, 3, 52, 1, 66, 3, 86, 3,
-  87, 1, 128, 1, 2, 127, 0, 127, 1, 127, 2, 127, 141, 236, 220, 216, 6, 127,
-  15, 105, 110, 105, 116, 32, 119, 104, 105, 116, 101, 98, 111, 97, 114, 100,
-  127, 0, 127, 7, 126, 9, 99, 108, 101, 97, 114, 101, 100, 65, 116, 7, 115,
-  116, 114, 111, 107, 101, 115, 2, 0, 126, 2, 127, 2, 126, 1, 0, 126, 20, 0, 0,
-  2, 0, 0,
+  133, 111, 74, 131, 248, 157, 50, 171, 0, 151, 1, 1, 16, 0, 0, 0, 0, 0, 0, 0,
+  0, 0, 0, 0, 0, 0, 0, 0, 2, 1, 255, 241, 118, 121, 164, 208, 90, 42, 124, 88,
+  131, 124, 9, 219, 14, 204, 54, 25, 20, 5, 190, 66, 150, 195, 235, 87, 109,
+  111, 87, 77, 172, 244, 7, 1, 2, 3, 2, 19, 2, 35, 2, 53, 17, 64, 2, 86, 2, 8,
+  21, 23, 33, 2, 35, 2, 52, 1, 66, 3, 86, 3, 87, 1, 128, 1, 2, 127, 0, 127, 1,
+  127, 2, 127, 0, 127, 15, 105, 110, 105, 116, 32, 119, 104, 105, 116, 101, 98,
+  111, 97, 114, 100, 127, 0, 127, 7, 126, 13, 115, 99, 104, 101, 109, 97, 86,
+  101, 114, 115, 105, 111, 110, 7, 115, 116, 114, 111, 107, 101, 115, 2, 0, 2,
+  1, 2, 126, 1, 0, 126, 20, 0, 1, 2, 0, 0,
 ]);
 
 export function initWhiteboardDoc(draft: WhiteboardDoc): void {
+  draft.schemaVersion = 1;
   draft.strokes = {};
-  draft.clearedAt = 0;
+}
+
+export function resolveWhiteboardDocId(config?: WhiteboardConfig): string {
+  const ep = Number(config?.epoch);
+  return Number.isInteger(ep) && ep > 1 ? `whiteboard:v${ep}` : "whiteboard";
+}
+
+export function resolveWhiteboardWritePolicy(
+  config?: WhiteboardConfig
+): CrdtWritePolicy {
+  if (
+    config?.writePolicy === "owner-only" ||
+    config?.writePolicy === "wallet-required" ||
+    config?.writePolicy === "anyone"
+  ) {
+    return config.writePolicy;
+  }
+  if (config?.readOnlyForGuests) {
+    return "wallet-required";
+  }
+  return "anyone";
+}
+
+export function isValidWhiteboardDoc(raw: unknown): raw is WhiteboardDoc {
+  if (!raw || typeof raw !== "object") return false;
+  const d = raw as Record<string, unknown>;
+  return (
+    Boolean(d.strokes) &&
+    typeof d.strokes === "object" &&
+    !Array.isArray(d.strokes)
+  );
 }
 
 export function quantizeCoord(n: number): number {
   return Math.round(n * 10) / 10;
+}
+
+/**
+ * Packs quantized `(x, y)` stroke coordinates into a single little-endian IEEE-754 `Float32`
+ * `Uint8Array` scalar so a 200-point pen curve produces 1 Automerge `bytes` op instead of 400 RGA `List` ops.
+ */
+export function encodeStrokePoints(points: readonly number[]): Uint8Array {
+  const out = new Uint8Array(points.length * 4);
+  const view = new DataView(out.buffer, out.byteOffset, out.byteLength);
+  for (let i = 0; i < points.length; i++) {
+    view.setFloat32(i * 4, quantizeCoord(points[i]), true);
+  }
+  return out;
+}
+
+export function decodeStrokePoints(raw: unknown): number[] | null {
+  if (raw instanceof Uint8Array || ArrayBuffer.isView(raw)) {
+    const bytes =
+      raw instanceof Uint8Array
+        ? raw
+        : new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength);
+    if (bytes.byteLength < 8 || bytes.byteLength % 8 !== 0) return null;
+    const count = bytes.byteLength / 4;
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const pts = new Array<number>(count);
+    for (let i = 0; i < count; i++) {
+      const n = view.getFloat32(i * 4, true);
+      if (!Number.isFinite(n)) return null;
+      pts[i] = quantizeCoord(n);
+    }
+    return pts;
+  }
+  if (
+    Array.isArray(raw) &&
+    raw.length >= 2 &&
+    raw.length % 2 === 0 &&
+    raw.every((n) => typeof n === "number" && Number.isFinite(n))
+  ) {
+    return raw.map(quantizeCoord);
+  }
+  return null;
 }
 
 export function simplifyPenPoints(points: number[], minDist = 2.0): number[] {
@@ -93,35 +178,63 @@ function randomStrokeId(): string {
   return `${Date.now().toString(36)}-${hex}`;
 }
 
+function readScalarStr(raw: unknown): string | null {
+  if (typeof raw === "string") return raw;
+  if (Automerge.isImmutableString(raw)) return raw.toString();
+  return null;
+}
+
+export function parseStoredStroke(raw: unknown): WhiteboardStroke | null {
+  if (!raw || typeof raw !== "object") return null;
+  const s = raw as Record<string, unknown>;
+  const id = readScalarStr(s.id);
+  const kind = readScalarStr(s.kind);
+  const color = readScalarStr(s.color);
+  const authorKey = readScalarStr(s.authorKey);
+  const authorLabel = readScalarStr(s.authorLabel);
+  const width = s.width;
+  const createdAt = s.createdAt;
+  if (
+    !id ||
+    (kind !== "pen" &&
+      kind !== "line" &&
+      kind !== "rect" &&
+      kind !== "ellipse") ||
+    color === null ||
+    authorKey === null ||
+    authorLabel === null ||
+    typeof width !== "number" ||
+    !Number.isFinite(width) ||
+    typeof createdAt !== "number" ||
+    !Number.isFinite(createdAt)
+  ) {
+    return null;
+  }
+  const points = decodeStrokePoints(s.points);
+  if (!points || points.length < 2) return null;
+  return {
+    id,
+    kind,
+    color,
+    width,
+    points,
+    authorKey,
+    authorLabel,
+    createdAt,
+  };
+}
+
 export function isValidStroke(raw: unknown): raw is WhiteboardStroke {
-  if (!raw || typeof raw !== "object") return false;
-  const s = raw as Partial<WhiteboardStroke>;
-  return (
-    typeof s.id === "string" &&
-    s.id.length > 0 &&
-    (s.kind === "pen" ||
-      s.kind === "line" ||
-      s.kind === "rect" ||
-      s.kind === "ellipse") &&
-    typeof s.color === "string" &&
-    typeof s.width === "number" &&
-    Number.isFinite(s.width) &&
-    Array.isArray(s.points) &&
-    s.points.length >= 2 &&
-    s.points.length % 2 === 0 &&
-    typeof s.authorKey === "string" &&
-    typeof s.authorLabel === "string" &&
-    typeof s.createdAt === "number"
-  );
+  return parseStoredStroke(raw) !== null;
 }
 
 export function getOrderedStrokes(doc: WhiteboardDoc): WhiteboardStroke[] {
   if (!doc || !doc.strokes || typeof doc.strokes !== "object") return [];
-  const clearedAt = typeof doc.clearedAt === "number" ? doc.clearedAt : 0;
   const list: WhiteboardStroke[] = [];
   for (const val of Object.values(doc.strokes)) {
-    if (isValidStroke(val) && val.createdAt >= clearedAt) {
-      list.push(val);
+    const parsed = parseStoredStroke(val);
+    if (parsed) {
+      list.push(parsed);
     }
   }
   list.sort((a, b) => {
@@ -153,6 +266,20 @@ export function addStrokeToDoc(
     throw new Error("Stroke requires at least one coordinate pair");
   }
 
+  let resolvedCreatedAt = input.createdAt;
+  if (resolvedCreatedAt === undefined) {
+    let maxExisting = 0;
+    const curStrokes = handle.getDoc()?.strokes;
+    if (curStrokes && typeof curStrokes === "object") {
+      for (const s of Object.values(curStrokes)) {
+        if (s && typeof s.createdAt === "number" && Number.isFinite(s.createdAt)) {
+          if (s.createdAt > maxExisting) maxExisting = s.createdAt;
+        }
+      }
+    }
+    resolvedCreatedAt = Math.max(Date.now(), maxExisting + 1);
+  }
+
   const stroke: WhiteboardStroke = {
     id: input.id || randomStrokeId(),
     kind: input.kind,
@@ -161,21 +288,20 @@ export function addStrokeToDoc(
     points: normalizedPoints,
     authorKey: input.authorKey,
     authorLabel: input.authorLabel,
-    createdAt: input.createdAt ?? Date.now(),
+    createdAt: resolvedCreatedAt,
   };
 
+  const packedPoints = encodeStrokePoints(stroke.points);
+
   handle.change((draft) => {
-    if (!draft.strokes) {
-      draft.strokes = {};
-    }
     draft.strokes[stroke.id] = {
-      id: stroke.id,
-      kind: stroke.kind,
-      color: stroke.color,
+      id: new Automerge.ImmutableString(stroke.id),
+      kind: new Automerge.ImmutableString(stroke.kind),
+      color: new Automerge.ImmutableString(stroke.color),
       width: stroke.width,
-      points: [...stroke.points],
-      authorKey: stroke.authorKey,
-      authorLabel: stroke.authorLabel,
+      points: packedPoints,
+      authorKey: new Automerge.ImmutableString(stroke.authorKey),
+      authorLabel: new Automerge.ImmutableString(stroke.authorLabel),
       createdAt: stroke.createdAt,
     };
   }, `stroke:${stroke.kind}`);
@@ -216,17 +342,17 @@ export function eraseStrokeById(
   return true;
 }
 
+/**
+ * Clears all strokes causally observed in `draft.strokes` via Automerge Map key deletion,
+ * without setting a wall-clock `clearedAt` watermark that could hide post-clear strokes from clock-skewed peers.
+ */
 export function clearWhiteboardDoc(handle: CrdtDocHandle<WhiteboardDoc>): void {
-  const now = Date.now();
   handle.change((draft) => {
     if (draft.strokes) {
       for (const k of Object.keys(draft.strokes)) {
         delete draft.strokes[k];
       }
-    } else {
-      draft.strokes = {};
     }
-    draft.clearedAt = now;
   }, "clear");
 }
 

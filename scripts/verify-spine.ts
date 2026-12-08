@@ -643,7 +643,11 @@ try {
     const wsImportmap = JSON.parse(wsImMatch[1]);
     assert.equal(
       wsImportmap.imports["@automerge/automerge/slim"],
-      "./vendor/automerge@2.js"
+      "./vendor/automerge@3.js"
+    );
+    assert.equal(
+      wsImportmap.imports["@automerge/automerge"],
+      "./vendor/automerge@3.js"
     );
     assert.equal(
       wsImportmap.imports["@moduleth/automerge"],
@@ -693,7 +697,7 @@ try {
     const wasmGzSub = await httpGetWithHost(
       addrInfo.port,
       wsSubHost,
-      "/vendor/automerge@2.wasm",
+      "/vendor/automerge@3.wasm",
       "gzip"
     );
     assert.equal(wasmGzSub.statusCode, 200);
@@ -704,7 +708,7 @@ try {
     const wasmIdentitySub = await httpGetWithHost(
       addrInfo.port,
       wsSubHost,
-      "/vendor/automerge@2.wasm",
+      "/vendor/automerge@3.wasm",
       "identity"
     );
     assert.equal(wasmIdentitySub.statusCode, 200);
@@ -727,7 +731,7 @@ try {
       assert.equal(mJson.id, `official/${slug}`);
     }
 
-    // Verify ERC-8244 standalone html() + multi-chunk rawAsset("vendor/automerge@2.wasm") decompression
+    // Verify ERC-8244 standalone html() + multi-chunk rawAsset("vendor/automerge@3.wasm") decompression
     const wsStandaloneHtml = await (
       await fetch(`${baseUrl}/standalone/31337/${deployed.workspaceApp}.html`)
     ).text();
@@ -744,7 +748,7 @@ try {
     );
 
     const wasmAssetEntry = wsBundleMap.assets.find(
-      (a: { path: string }) => a.path === "vendor/automerge@2.wasm"
+      (a: { path: string }) => a.path === "vendor/automerge@3.wasm"
     );
     assert(
       wasmAssetEntry &&
@@ -756,7 +760,7 @@ try {
       address: deployed.workspaceApp,
       abi: modulethAppAbi,
       functionName: "rawAsset",
-      args: ["vendor/automerge@2.wasm"],
+      args: ["vendor/automerge@3.wasm"],
     })) as Hex;
     const onChainWasmGzBytes = Buffer.from(onChainWasmGzHex.slice(2), "hex");
     assert.equal(onChainWasmGzBytes.equals(diskWasmGz), true);
@@ -1064,7 +1068,7 @@ try {
 
       // On-chain WASM route returns 404 in CDN-WASM mode (triggering SHA-256 CDN fallback in browser)
       const cdnWasmRoute = await fetch(
-        `${baseUrl}/app/31337/${cdnDeployed.workspaceApp}/vendor/automerge@2.wasm`
+        `${baseUrl}/app/31337/${cdnDeployed.workspaceApp}/vendor/automerge@3.wasm`
       );
       assert.equal(cdnWasmRoute.status, 404);
 

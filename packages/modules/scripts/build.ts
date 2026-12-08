@@ -38,7 +38,7 @@ await build({
 });
 writeGzipAndLog("trystero-nostr.js", trysteroVendorOut);
 
-// 1b. Build shared vendor `@automerge/automerge/slim` ESM + standalone `.wasm.gz` for SSTORE2 deduplication
+// 1b. Build shared vendor `@automerge/automerge/slim` (Automerge 3) ESM + standalone `.wasm.gz` for SSTORE2 deduplication
 const automergeVendorEntry = resolve(distDir, "_automerge-slim-entry.js");
 writeFileSync(
   automergeVendorEntry,
@@ -57,7 +57,7 @@ await build({
 writeGzipAndLog("automerge-vendor.js", automergeJsOut);
 
 const EXPECTED_AUTOMERGE_WASM_SHA256 =
-  "3b6d9ad63e3f7adf2dd7d733fb206c7304c3e4b3428313e2ea631b4b104990da";
+  "2a613b3ba557689889eadd66a54732223859be0f9a45b933d1512d8f2686367a";
 const automergeWasmSrc = require.resolve("@automerge/automerge/automerge.wasm");
 const automergeWasmOut = resolve(distDir, "automerge.wasm");
 copyFileSync(automergeWasmSrc, automergeWasmOut);

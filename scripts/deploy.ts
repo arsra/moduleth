@@ -337,7 +337,7 @@ export async function deployModulethSuite(
   log(
     `[deploy:${networkKey}] WASM Mode : ${
       wasmMode === "cdn"
-        ? "cdn (SHA-256 pinned, skips 646 KB WASM upload; pass --onchain-wasm for full SSTORE2 WASM)"
+        ? "cdn (SHA-256 pinned, skips 1.1 MB WASM upload; pass --onchain-wasm for full SSTORE2 WASM)"
         : wasmMode
     }`
   );
@@ -731,6 +731,17 @@ export async function deployModulethSuite(
   let whiteboardId: Hex | undefined;
   let docsId: Hex | undefined;
   if (!opts.skipAutomerge) {
+    const automergeJsAsset = {
+      routePath: "vendor/automerge@3.js",
+      pointers: ptrs("vendor/automerge-js"),
+      contentType: "application/javascript",
+      gzipped: true,
+    };
+    const automergeImports = [
+      { specifier: "@automerge/automerge/slim", routePath: "vendor/automerge@3.js" },
+      { specifier: "@automerge/automerge", routePath: "vendor/automerge@3.js" },
+    ];
+
     automergeId = await ensurePublished({
       namespace: "official",
       slug: "automerge",
@@ -742,16 +753,11 @@ export async function deployModulethSuite(
       requires: [capTransport],
       extension: zeroAddress,
       assets: [
-        {
-          routePath: "vendor/automerge@2.js",
-          pointers: ptrs("vendor/automerge-js"),
-          contentType: "application/javascript",
-          gzipped: true,
-        },
+        automergeJsAsset,
         ...(useOnchainWasm
           ? [
               {
-                routePath: "vendor/automerge@2.wasm",
+                routePath: "vendor/automerge@3.wasm",
                 pointers: ptrs("vendor/automerge-wasm"),
                 contentType: "application/wasm",
                 gzipped: true,
@@ -766,8 +772,7 @@ export async function deployModulethSuite(
         },
       ],
       imports: [
-        { specifier: "@automerge/automerge/slim", routePath: "vendor/automerge@2.js" },
-        { specifier: "@automerge/automerge", routePath: "vendor/automerge@2.js" },
+        ...automergeImports,
         { specifier: "@moduleth/automerge", routePath: "modules/official/automerge@1.js" },
       ],
     });
@@ -784,6 +789,7 @@ export async function deployModulethSuite(
       extension: zeroAddress,
       assets: [
         preactAsset,
+        automergeJsAsset,
         {
           routePath: "modules/official/whiteboard@1.js",
           pointers: ptrs("official/whiteboard"),
@@ -793,6 +799,7 @@ export async function deployModulethSuite(
       ],
       imports: [
         ...preactImports,
+        ...automergeImports,
         { specifier: "@moduleth/whiteboard", routePath: "modules/official/whiteboard@1.js" },
       ],
     });
@@ -809,12 +816,7 @@ export async function deployModulethSuite(
       extension: zeroAddress,
       assets: [
         preactAsset,
-        {
-          routePath: "vendor/automerge@2.js",
-          pointers: ptrs("vendor/automerge-js"),
-          contentType: "application/javascript",
-          gzipped: true,
-        },
+        automergeJsAsset,
         {
           routePath: "modules/official/docs@1.js",
           pointers: ptrs("official/docs"),
@@ -824,7 +826,7 @@ export async function deployModulethSuite(
       ],
       imports: [
         ...preactImports,
-        { specifier: "@automerge/automerge/slim", routePath: "vendor/automerge@2.js" },
+        ...automergeImports,
         { specifier: "@moduleth/docs", routePath: "modules/official/docs@1.js" },
       ],
     });
