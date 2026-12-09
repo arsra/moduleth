@@ -20,6 +20,10 @@ contract ModulethApp is IERC5219, IERC8244 {
     using DynamicBufferLib for DynamicBufferLib.DynamicBuffer;
 
     bytes32 public constant ADMIN_MODULE_ID = keccak256("official/admin");
+    /// @notice Maximum `appTitle` length in bytes (bounds the gas of every page that renders titles)
+    uint256 public constant MAX_TITLE_LENGTH = 128;
+    /// @dev Fixed gas stipend for the best-effort `IModuleExtension.onUninstall` hook
+    uint256 internal constant UNINSTALL_GAS_STIPEND = 200_000;
 
     address public immutable registry;
     address public immutable renderer;
@@ -45,6 +49,7 @@ contract ModulethApp is IERC5219, IERC8244 {
     error InvalidOwner();
     error ModuleNotInstalled(bytes32 moduleId);
     error AssetNotFound(string routePath);
+    error TitleTooLong(uint256 length);
 
     modifier onlyOwner() {
         if (msg.sender != owner) revert Unauthorized();
@@ -71,6 +76,7 @@ contract ModulethApp is IERC5219, IERC8244 {
     ) external {
         if (_initialized) revert AlreadyInitialized();
         if (!initialFrozen && initialOwner == address(0)) revert InvalidOwner();
+        _checkTitle(title);
         _initialized = true;
 
         owner = initialOwner;
@@ -79,7 +85,9 @@ contract ModulethApp is IERC5219, IERC8244 {
         ModuleRecord[] memory records = ModuleRegistry(registry).validateComposition(initialModules);
 
         for (uint256 i = 0; i < initialConfigs.length; i++) {
-            moduleConfigs[initialConfigs[i].moduleId] = initialConfigs[i].configJson;
+            bytes32 cfgModuleId = initialConfigs[i].moduleId;
+            if (!_containsModule(initialModules, cfgModuleId)) revert ModuleNotInstalled(cfgModuleId);
+            moduleConfigs[cfgModuleId] = initialConfigs[i].configJson;
         }
 
         for (uint256 i = 0; i < initialModules.length; i++) {
@@ -133,14 +141,24 @@ contract ModulethApp is IERC5219, IERC8244 {
                 !_containsAddressBefore(prevExtensions, i, oldExt) &&
                 !_containsExtensionBefore(nextRecords, nextRecords.length, oldExt)
             ) {
-                (bool ok, ) = oldExt.call(abi.encodeCall(IModuleExtension.onUninstall, ()));
-                ok;
+                _tryUninstall(oldExt);
             }
         }
 
         for (uint256 i = 0; i < configs.length; i++) {
-            moduleConfigs[configs[i].moduleId] = configs[i].configJson;
-            emit ModuleConfigUpdated(configs[i].moduleId, configs[i].configJson);
+            bytes32 cfgModuleId = configs[i].moduleId;
+            if (!_containsModule(nextModules, cfgModuleId)) revert ModuleNotInstalled(cfgModuleId);
+            moduleConfigs[cfgModuleId] = configs[i].configJson;
+            emit ModuleConfigUpdated(cfgModuleId, configs[i].configJson);
+        }
+
+        // Clear configs of removed modules so a later re-add starts from a clean config
+        for (uint256 i = 0; i < prevModules.length; i++) {
+            bytes32 prevId = prevModules[i].moduleId;
+            if (!_containsModule(nextModules, prevId) && bytes(moduleConfigs[prevId]).length > 0) {
+                delete moduleConfigs[prevId];
+                emit ModuleConfigUpdated(prevId, "");
+            }
         }
 
         delete _activeModules;
@@ -185,6 +203,7 @@ contract ModulethApp is IERC5219, IERC8244 {
     }
 
     function setTitle(string calldata newTitle) external onlyOwner whenNotFrozen {
+        _checkTitle(newTitle);
         appTitle = newTitle;
         emit TitleUpdated(newTitle);
     }
@@ -374,6 +393,31 @@ contract ModulethApp is IERC5219, IERC8244 {
             first = false;
         }
         return string(buf.data);
+    }
+
+    function _checkTitle(string calldata title) internal pure {
+        uint256 len = bytes(title).length;
+        if (len > MAX_TITLE_LENGTH) revert TitleTooLong(len);
+    }
+
+    /// @dev Calls `onUninstall()` with a fixed gas stipend and copies no return data, so an extension can
+    ///      neither burn the caller's gas nor return a huge payload whose memory copy reverts `setModules`.
+    function _tryUninstall(address ext) internal {
+        bytes4 selector = IModuleExtension.onUninstall.selector;
+        assembly ("memory-safe") {
+            mstore(0x00, selector)
+            pop(call(UNINSTALL_GAS_STIPEND, ext, 0, 0x00, 0x04, 0x00, 0x00))
+        }
+    }
+
+    function _containsModule(
+        ModuleRef[] calldata list,
+        bytes32 moduleId
+    ) internal pure returns (bool) {
+        for (uint256 i = 0; i < list.length; i++) {
+            if (list[i].moduleId == moduleId) return true;
+        }
+        return false;
     }
 
     function _getInstalledVersion(bytes32 moduleId) internal view returns (bool, uint32) {

@@ -180,8 +180,7 @@ contract ModuleRegistry is Ownable {
         if (offset >= total || limit == 0) {
             return new ModuleSummary[](0);
         }
-        uint256 end = offset + limit;
-        if (end > total) end = total;
+        uint256 end = limit > total - offset ? total : offset + limit;
         out = new ModuleSummary[](end - offset);
         for (uint256 i = offset; i < end; i++) {
             out[i - offset] = _summaries[allModuleIds[i]];

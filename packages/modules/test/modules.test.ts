@@ -55,6 +55,8 @@ import {
   encodeSetModules,
   encodeSetTitle,
   encodeValidateComposition,
+  MAX_TITLE_BYTES,
+  titleByteLength,
 } from "../src/admin-abi.ts";
 import { ensureWalletChain } from "../src/chain-switch.ts";
 import * as Automerge from "@automerge/automerge/slim";
@@ -892,6 +894,12 @@ assert.equal(
     args: ["Updated Sovereign Space"],
   })
 );
+
+// Title limit mirrors ModulethApp.MAX_TITLE_LENGTH and counts UTF-8 bytes, not UTF-16 code units
+assert.equal(MAX_TITLE_BYTES, 128);
+assert.equal(titleByteLength("a".repeat(128)), 128);
+assert.equal(titleByteLength("\u00e9".repeat(64)), 128);
+assert.equal(titleByteLength("\u00e9".repeat(65)), 130);
 
 assert.equal(
   encodeSetModuleConfig(modIdA, '{"historyMode":"ephemeral"}', "0x1234"),

@@ -18,6 +18,8 @@ import {
   encodeSetModules,
   encodeSetTitle,
   encodeValidateComposition,
+  MAX_TITLE_BYTES,
+  titleByteLength,
   type ModuleConfigWriteInput,
   type ModuleRefInput,
   type RegistryModuleSummary,
@@ -563,6 +565,10 @@ function AdminDrawerView({
     const trimmed = titleInput.trim();
     if (!trimmed) {
       setTxError("App title cannot be empty.");
+      return;
+    }
+    if (titleByteLength(trimmed) > MAX_TITLE_BYTES) {
+      setTxError(`App title must be at most ${MAX_TITLE_BYTES} bytes (UTF-8).`);
       return;
     }
     await executeTx("Update App Title", encodeSetTitle(trimmed));

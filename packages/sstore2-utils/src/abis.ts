@@ -457,6 +457,11 @@ export const modulethFactoryAbi = [
     inputs: [],
     outputs: [{ name: "", type: "address[]" }],
   },
+  {
+    type: "error",
+    name: "ModuleNotInTemplate",
+    inputs: [{ name: "moduleId", type: "bytes32" }],
+  },
 ] as const;
 
 export const modulethAppAbi = [
@@ -576,6 +581,23 @@ export const modulethAppAbi = [
     stateMutability: "nonpayable",
     inputs: [],
     outputs: [],
+  },
+  {
+    type: "function",
+    name: "MAX_TITLE_LENGTH",
+    stateMutability: "view",
+    inputs: [],
+    outputs: [{ name: "", type: "uint256" }],
+  },
+  {
+    type: "error",
+    name: "TitleTooLong",
+    inputs: [{ name: "length", type: "uint256" }],
+  },
+  {
+    type: "error",
+    name: "ModuleNotInstalled",
+    inputs: [{ name: "moduleId", type: "bytes32" }],
   },
 ] as const;
 

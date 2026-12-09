@@ -112,8 +112,7 @@ contract BoardExtension is IModuleExtension {
         if (offset >= total || limit == 0) {
             return new Post[](0);
         }
-        uint256 end = offset + limit;
-        if (end > total) end = total;
+        uint256 end = limit > total - offset ? total : offset + limit;
         out = new Post[](end - offset);
         for (uint256 i = offset; i < end; i++) {
             out[i - offset] = _posts[app][i];

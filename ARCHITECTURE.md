@@ -73,9 +73,9 @@ A maximally on-chain, composable web application protocol where feature bundles 
 ### 2.3 `ModulethApp.sol` & `ModulethRenderer.sol`
 - **State (`ModulethApp`):** `owner`, `frozen`, `appTitle`, active `ModuleRef[]`, and `mapping(bytes32 moduleId => string configJson)`.
 - **Owner Controls (disabled permanently when `frozen == true`, including via creation-time `freezeOnCreate`):**
-  - `setModules(ModuleRef[] calldata nextModules, ModuleConfigInput[] calldata configs)`
+  - `setModules(ModuleRef[] calldata nextModules, ModuleConfigInput[] calldata configs)` (every config must target a module in `nextModules`, else `ModuleNotInstalled`; configs of removed modules are cleared so a re-add starts clean; a removed extension's `onUninstall` runs best-effort with a fixed 200,000 gas stipend and no return-data copy, so a hostile extension cannot block removal)
   - `setModuleConfig(bytes32 moduleId, string calldata configJson, bytes calldata extensionData)`
-  - `setTitle(string calldata newTitle)`
+  - `setTitle(string calldata newTitle)` (titles are capped at `MAX_TITLE_LENGTH = 128` bytes, also enforced in `initialize`, bounding the gas of every page that renders titles)
   - `transferOwnership(address newOwner)`
   - `freeze()` (locks app while preserving `owner` address for read-only identity in extensions like `BoardExtension`)
   - `renounceAndFreeze()` (atomically sets `owner = address(0)` and `frozen = true`)
@@ -87,7 +87,7 @@ A maximally on-chain, composable web application protocol where feature bundles 
   - `html()` delegates to `ModulethRenderer.renderStandalone(...)` to return a single-call self-bootstrapping HTML document containing on-chain `sha256` digests for every SSTORE2 asset, an inline JSON-RPC/EIP-1193 loader (`window.ethereum` -> user-saved `localStorage` -> public RPC failover pool -> manual RPC prompt; never auto-dialing untrusted `?rpc=` query params) that verifies `SHA-256` before `DecompressionStream('gzip')` `Blob` URL importmap assembly, and a post-bootstrap `<meta http-equiv="Content-Security-Policy">` lock that revokes `'unsafe-inline'` before module execution.
 
 ### 2.4 `ModulethFactory.sol` & `BoardExtension.sol`
-- **`ModulethFactory`:** Open template catalog (`official` + community templates), `createApp(..., bool freezeOnCreate)` and `createCustomApp(..., bool freezeOnCreate)` deploying deterministic `CREATE2` EIP-1167 clones, `predictAppAddress` for vanity salt mining, app indexing (`frozenAtCreation`), and ERC-5219 / ERC-8244 Launchpad serving.
+- **`ModulethFactory`:** Open template catalog (`official` + community templates; `defaultConfigs` must target `baseModules`, else `ModuleNotInTemplate`), `createApp(..., bool freezeOnCreate)` and `createCustomApp(..., bool freezeOnCreate)` deploying deterministic `CREATE2` EIP-1167 clones, `predictAppAddress` for vanity salt mining, app indexing (`frozenAtCreation`), and ERC-5219 / ERC-8244 Launchpad serving.
 - **`BoardExtension`:** Isolated `IModuleExtension` storing per-app posting policies (`owner-only` vs `anyone`) and permanent on-chain announcements/posts.
 
 ---

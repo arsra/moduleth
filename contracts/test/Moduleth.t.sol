@@ -72,6 +72,25 @@ contract TrackingExtension is IModuleExtension {
     }
 }
 
+/// @dev Hostile onUninstall: expands memory with all the gas it is given, then returns all of it,
+///      so a caller that copies return data pays the same memory cost again with only 1/64 of the gas left
+contract ReturnBombExtension is IModuleExtension {
+    function onInstall(bytes calldata) external override {}
+
+    function onConfigure(bytes calldata) external override {}
+
+    function onUninstall() external view override {
+        assembly {
+            let size := 0x20
+            for {} gt(gas(), 60000) {} {
+                size := add(size, 0x400)
+                mstore(size, 1)
+            }
+            return(0, size)
+        }
+    }
+}
+
 contract NonSstore2Contract {
     function ping() external pure returns (uint256) {
         return 1;
@@ -808,6 +827,213 @@ contract ModulethTest is Test {
         st = sharedExt.getState(appAddr);
         assertFalse(st.installed);
         assertEq(st.uninstallCount, 1);
+    }
+
+    /*//////////////////////////////////////////////////////////////
+                    PRE-TESTNET HARDENING REGRESSIONS
+    //////////////////////////////////////////////////////////////*/
+
+    /// @dev EIP-7825 per-transaction gas cap enforced on Ethereum L1 and Sepolia since Fusaka
+    uint256 internal constant TX_GAS_CAP = 16_777_216;
+
+    function testReturnBombExtensionCannotBlockRemoval() public {
+        ReturnBombExtension bomb = new ReturnBombExtension();
+        address[] memory ptrs = _writeChunks("export default {};");
+        vm.prank(alice);
+        (bytes32 bombModId, ) = registry.publishModule(_extModInput("bomb", address(bomb), ptrs));
+
+        ModuleRef[] memory mods = new ModuleRef[](2);
+        mods[0] = ModuleRef(coreId, 1);
+        mods[1] = ModuleRef(bombModId, 1);
+        vm.prank(alice);
+        ModulethApp app = ModulethApp(
+            factory.createCustomApp("Bomb App", mods, new ModuleConfigInput[](0), bytes32(uint256(901)), false)
+        );
+
+        ModuleRef[] memory coreOnly = new ModuleRef[](1);
+        coreOnly[0] = ModuleRef(coreId, 1);
+        vm.prank(alice);
+        (bool ok, ) = address(app).call{gas: TX_GAS_CAP}(
+            abi.encodeCall(ModulethApp.setModules, (coreOnly, new ModuleConfigInput[](0)))
+        );
+        assertTrue(ok, "hostile onUninstall must not block module removal");
+        assertEq(app.getActiveModules().length, 1);
+    }
+
+    function testTitleLengthIsCapped() public {
+        ModuleRef[] memory mods = new ModuleRef[](1);
+        mods[0] = ModuleRef(coreId, 1);
+        string memory maxTitle = _repeat("a", 128);
+        string memory longTitle = _repeat("a", 129);
+
+        vm.prank(alice);
+        vm.expectRevert(abi.encodeWithSelector(ModulethApp.TitleTooLong.selector, 129));
+        factory.createCustomApp(longTitle, mods, new ModuleConfigInput[](0), bytes32(uint256(902)), false);
+
+        vm.prank(alice);
+        ModulethApp app = ModulethApp(
+            factory.createCustomApp(maxTitle, mods, new ModuleConfigInput[](0), bytes32(uint256(902)), false)
+        );
+        assertEq(app.appTitle(), maxTitle);
+        assertEq(app.MAX_TITLE_LENGTH(), 128);
+
+        vm.prank(alice);
+        vm.expectRevert(abi.encodeWithSelector(ModulethApp.TitleTooLong.selector, 129));
+        app.setTitle(longTitle);
+
+        vm.prank(alice);
+        app.setTitle(_repeat("b", 128));
+        assertEq(app.appTitle(), _repeat("b", 128));
+    }
+
+    function testLaunchpadHtmlGasBoundedWithMaxLengthHostileTitles() public {
+        // '"' is the costliest character to escape (6 output bytes); fill the launchpad's 50-app window with it
+        string memory hostile = _repeat("\"", 128);
+        ModuleRef[] memory mods = new ModuleRef[](1);
+        mods[0] = ModuleRef(coreId, 1);
+        address last;
+        vm.startPrank(bob);
+        for (uint256 i = 0; i < 50; i++) {
+            last = factory.createCustomApp(hostile, mods, new ModuleConfigInput[](0), bytes32(i), false);
+        }
+        vm.stopPrank();
+
+        uint256 g = gasleft();
+        string memory page = factory.html();
+        uint256 launchpadGas = g - gasleft();
+        g = gasleft();
+        ModulethApp(last).html();
+        uint256 appGas = g - gasleft();
+        emit log_named_uint("factory.html() gas, 50 apps x 128 '\"'", launchpadGas);
+        emit log_named_uint("app.html() gas, 128 '\"' title", appGas);
+        assertLt(launchpadGas, 5_000_000, "launchpad html() must stay far below eth_call gas caps");
+        assertLt(appGas, 2_000_000);
+        assertEq(_countOccurrences(page, _repeat("&quot;", 128)), 50);
+        assertFalse(LibString.contains(page, "\"\""), "raw title quotes leaked into launchpad html()");
+
+        // Markup in titles is escaped in the launchpad list
+        vm.prank(bob);
+        factory.createCustomApp("</li><script>alert(1)</script>", mods, new ModuleConfigInput[](0), bytes32(uint256(50)), false);
+        page = factory.html();
+        assertFalse(LibString.contains(page, "<script>alert(1)"));
+        assertTrue(LibString.contains(page, "&lt;/li&gt;&lt;script&gt;alert(1)&lt;/script&gt;"));
+    }
+
+    function testPaginationClampsHugeLimits() public {
+        uint256 max = type(uint256).max;
+        assertEq(registry.getModuleSummaries(0, max).length, registry.totalModules());
+        assertEq(registry.getModuleSummaries(2, max).length, registry.totalModules() - 2);
+        assertEq(registry.getModuleSummaries(1, 2).length, 2);
+        assertEq(factory.getTemplates(0, max).length, 1);
+
+        ModuleRef[] memory mods = new ModuleRef[](2);
+        mods[0] = ModuleRef(coreId, 1);
+        mods[1] = ModuleRef(boardId, 1);
+        ModuleConfigInput[] memory cfgs = new ModuleConfigInput[](1);
+        cfgs[0] = ModuleConfigInput(boardId, "{}", abi.encode(BoardExtension.PostingPolicy.OwnerOnly));
+        vm.startPrank(alice);
+        address appAddr = factory.createCustomApp("Paged", mods, cfgs, bytes32(uint256(903)), false);
+        factory.createCustomApp("Paged 2", mods, cfgs, bytes32(uint256(904)), false);
+        boardExt.createPost(appAddr, "one", false);
+        boardExt.createPost(appAddr, "two", false);
+        boardExt.createPost(appAddr, "three", false);
+        vm.stopPrank();
+
+        assertEq(factory.getApps(0, max).length, 2);
+        assertEq(factory.getApps(1, max).length, 1);
+        assertEq(boardExt.getPosts(appAddr, 0, max).length, 3);
+        BoardExtension.Post[] memory tail = boardExt.getPosts(appAddr, 1, max);
+        assertEq(tail.length, 2);
+        assertEq(tail[1].content, "three");
+    }
+
+    function testConfigsMustTargetActiveModules() public {
+        ModuleRef[] memory coreOnly = new ModuleRef[](1);
+        coreOnly[0] = ModuleRef(coreId, 1);
+        ModuleConfigInput[] memory strayCfg = new ModuleConfigInput[](1);
+        strayCfg[0] = ModuleConfigInput(chatId, "{\"historyMode\":\"ephemeral\"}", "");
+
+        // initialize (via factory) rejects configs for modules outside the composition
+        vm.prank(alice);
+        vm.expectRevert(abi.encodeWithSelector(ModulethApp.ModuleNotInstalled.selector, chatId));
+        factory.createCustomApp("Stray", coreOnly, strayCfg, bytes32(uint256(905)), false);
+
+        // createApp overrides are checked against the merged module set
+        vm.prank(alice);
+        vm.expectRevert(abi.encodeWithSelector(ModulethApp.ModuleNotInstalled.selector, boardId));
+        factory.createApp(
+            0,
+            "Stray Override",
+            new ModuleRef[](0),
+            _singleCfg(boardId, "{}"),
+            bytes32(uint256(906)),
+            false
+        );
+
+        // createTemplate rejects default configs for modules outside the template
+        vm.expectRevert(abi.encodeWithSelector(ModulethFactory.ModuleNotInTemplate.selector, chatId));
+        factory.createTemplate(
+            ModulethFactory.TemplateInput({
+                slug: "stray",
+                title: "Stray",
+                description: "",
+                baseModules: coreOnly,
+                defaultConfigs: strayCfg
+            })
+        );
+
+        // Template app: core + trystero + chat, chat seeded with the template default config
+        vm.prank(alice);
+        ModulethApp app = ModulethApp(
+            factory.createApp(0, "Config App", new ModuleRef[](0), new ModuleConfigInput[](0), bytes32(uint256(907)), false)
+        );
+        assertEq(app.moduleConfigs(chatId), "{\"historyMode\":\"p2p-sync\",\"maxMessages\":200}");
+
+        ModuleRef[] memory noChat = new ModuleRef[](2);
+        noChat[0] = ModuleRef(coreId, 1);
+        noChat[1] = ModuleRef(trysteroId, 1);
+
+        // setModules rejects configs for modules outside the next set
+        vm.prank(alice);
+        vm.expectRevert(abi.encodeWithSelector(ModulethApp.ModuleNotInstalled.selector, chatId));
+        app.setModules(noChat, strayCfg);
+
+        // Removing chat clears its config (and says so), so a re-add does not resurrect it
+        vm.expectEmit(true, false, false, true, address(app));
+        emit ModulethApp.ModuleConfigUpdated(chatId, "");
+        vm.prank(alice);
+        app.setModules(noChat, new ModuleConfigInput[](0));
+        assertEq(app.moduleConfigs(chatId), "");
+
+        ModuleRef[] memory withChat = new ModuleRef[](3);
+        withChat[0] = ModuleRef(coreId, 1);
+        withChat[1] = ModuleRef(trysteroId, 1);
+        withChat[2] = ModuleRef(chatId, 1);
+        vm.prank(alice);
+        app.setModules(withChat, new ModuleConfigInput[](0));
+        assertEq(app.moduleConfigs(chatId), "");
+
+        // A retained module (here upgraded to a new version) keeps its config
+        vm.prank(alice);
+        app.setModuleConfig(chatId, "{\"maxMessages\":50}", "");
+        address[] memory chatV2Ptrs = _writeChunks(abi.encodePacked(hex"1f8b08", "chat-v2"));
+        vm.prank(admin);
+        registry.publishModule(_chatV2Input(chatV2Ptrs));
+        withChat[2] = ModuleRef(chatId, 2);
+        vm.prank(alice);
+        app.setModules(withChat, new ModuleConfigInput[](0));
+        assertEq(app.moduleConfigs(chatId), "{\"maxMessages\":50}");
+    }
+
+    function _singleCfg(bytes32 moduleId, string memory json) internal pure returns (ModuleConfigInput[] memory cfgs) {
+        cfgs = new ModuleConfigInput[](1);
+        cfgs[0] = ModuleConfigInput(moduleId, json, "");
+    }
+
+    function _repeat(string memory unit, uint256 times) internal pure returns (string memory out) {
+        for (uint256 i = 0; i < times; i++) {
+            out = string.concat(out, unit);
+        }
     }
 
     /*//////////////////////////////////////////////////////////////

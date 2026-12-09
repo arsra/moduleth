@@ -11,7 +11,6 @@ import {IERC8244} from "./interfaces/IERC8244.sol";
 import {ModuleRegistry} from "./ModuleRegistry.sol";
 import {ModulethApp} from "./ModulethApp.sol";
 import {AssetRef, ModuleConfigInput, ModuleRef} from "./types/ModuleTypes.sol";
-import {JsonEscape} from "./utils/JsonEscape.sol";
 import {SSTORE2ChunkReader} from "./utils/SSTORE2ChunkReader.sol";
 
 /// @title ModulethFactory — Open template catalog, CREATE2 EIP-1167 app spawner, and ERC-5219/8244 Launchpad server
@@ -76,6 +75,7 @@ contract ModulethFactory is Ownable, IERC5219, IERC8244 {
     event LaunchpadAssetsUpdated(uint256 indexChunkCount, uint256 assetCount);
 
     error TemplateNotFound(uint256 templateId);
+    error ModuleNotInTemplate(bytes32 moduleId);
 
     constructor(
         address _registry,
@@ -91,6 +91,18 @@ contract ModulethFactory is Ownable, IERC5219, IERC8244 {
         TemplateInput calldata input
     ) external returns (uint256 templateId) {
         ModuleRegistry(registry).validateComposition(input.baseModules);
+        // Default configs must target template modules, or every createApp from this template would revert
+        for (uint256 i = 0; i < input.defaultConfigs.length; i++) {
+            bytes32 cfgModuleId = input.defaultConfigs[i].moduleId;
+            bool found = false;
+            for (uint256 j = 0; j < input.baseModules.length; j++) {
+                if (input.baseModules[j].moduleId == cfgModuleId) {
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) revert ModuleNotInTemplate(cfgModuleId);
+        }
 
         templateId = _templatePointers.length;
         bool isOfficial = (msg.sender == owner());
@@ -126,8 +138,7 @@ contract ModulethFactory is Ownable, IERC5219, IERC8244 {
     ) external view returns (TemplateRecord[] memory out) {
         uint256 total = _templatePointers.length;
         if (offset >= total || limit == 0) return new TemplateRecord[](0);
-        uint256 end = offset + limit;
-        if (end > total) end = total;
+        uint256 end = limit > total - offset ? total : offset + limit;
         out = new TemplateRecord[](end - offset);
         for (uint256 i = offset; i < end; i++) {
             out[i - offset] = abi.decode(SSTORE2.read(_templatePointers[i]), (TemplateRecord));
@@ -222,8 +233,7 @@ contract ModulethFactory is Ownable, IERC5219, IERC8244 {
     function getApps(uint256 offset, uint256 limit) external view returns (AppInfo[] memory out) {
         uint256 total = _allApps.length;
         if (offset >= total || limit == 0) return new AppInfo[](0);
-        uint256 end = offset + limit;
-        if (end > total) end = total;
+        uint256 end = limit > total - offset ? total : offset + limit;
         out = new AppInfo[](end - offset);
         for (uint256 i = offset; i < end; i++) {
             out[i - offset] = _allApps[i];
@@ -346,7 +356,7 @@ contract ModulethFactory is Ownable, IERC5219, IERC8244 {
         uint256 start = _allApps.length > 50 ? _allApps.length - 50 : 0;
         for (uint256 i = start; i < _allApps.length; i++) {
             buf.p("<li>");
-            buf.p(bytes(JsonEscape.escapeHtml(_allApps[i].initialTitle)));
+            buf.p(bytes(LibString.escapeHTML(_allApps[i].initialTitle)));
             buf.p(" &mdash; <code>");
             buf.p(bytes(LibString.toHexStringChecksummed(_allApps[i].app)));
             buf.p("</code></li>");

@@ -14,6 +14,13 @@ export const SELECTORS = {
   moduleConfigs: "0x4e42c5ff",
 } as const;
 
+/** Mirrors `ModulethApp.MAX_TITLE_LENGTH`: app titles are capped at 128 UTF-8 bytes on-chain. */
+export const MAX_TITLE_BYTES = 128;
+
+export function titleByteLength(title: string): number {
+  return encoder.encode(title).length;
+}
+
 export interface ModuleRefInput {
   moduleId: string;
   version: number;
