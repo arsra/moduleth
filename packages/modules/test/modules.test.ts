@@ -32,6 +32,7 @@ import {
   probeTurnServers,
   resolveRelayOnly,
   resolveRelays,
+  resolveTransportPillPresentation,
   shouldAutoConnectOnBoot,
   type MinimalRTCPeerConnection,
   type MinimalWebSocketLike,
@@ -741,6 +742,50 @@ const relayRoomOpts = buildJoinRoomOptions({
 assert.equal(relayRoomOpts.rtcConfig?.iceTransportPolicy, "relay");
 assert.deepEqual(relayRoomOpts.rtcConfig?.iceServers, []);
 assert.deepEqual(relayRoomOpts.turnConfig, parsedTurn);
+
+// Header pill must switch to amber warning when 0 peers are connected and a WebRTC/TURN error occurred
+assert.deepEqual(
+  resolveTransportPillPresentation({
+    state: "ready",
+    peerIds: [],
+    openRelayCount: 2,
+    lastError: "could not connect to peer X after exchanging SDP; verify TURN server URLs and credentials",
+  }),
+  { tone: "warn", dotColor: "#f59e0b", label: "0 Peers" }
+);
+assert.deepEqual(
+  resolveTransportPillPresentation({
+    state: "ready",
+    peerIds: [],
+    openRelayCount: 2,
+  }),
+  { tone: "waiting", dotColor: "#60a5fa", label: "0 Peers" }
+);
+assert.deepEqual(
+  resolveTransportPillPresentation({
+    state: "ready",
+    peerIds: ["peer-a"],
+    openRelayCount: 2,
+  }),
+  { tone: "ok", dotColor: "#4ade80", label: "1 Peer" }
+);
+assert.deepEqual(
+  resolveTransportPillPresentation({
+    state: "error",
+    peerIds: [],
+    openRelayCount: 0,
+    lastError: "Signaling failed",
+  }),
+  { tone: "error", dotColor: "#ff6b6b", label: "0 Peers" }
+);
+assert.deepEqual(
+  resolveTransportPillPresentation({
+    state: "gated",
+    peerIds: [],
+    openRelayCount: 0,
+  }),
+  { tone: "offline", dotColor: "#8b95ab", label: "Offline · Join P2P" }
+);
 
 /*//////////////////////////////////////////////////////////////
       2. CHAT SIGNED ENVELOPES, P2P-SYNC & EPHEMERAL TESTS

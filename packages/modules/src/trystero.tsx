@@ -21,6 +21,7 @@ import {
   probeTurnServers,
   resolveRelayOnly,
   resolveRelays,
+  resolveTransportPillPresentation,
   sanitizeTurnItem,
   shouldAutoConnectOnBoot,
   type TurnProbeResult,
@@ -382,7 +383,7 @@ function createTransportService(
       roomUnsubs.push(
         room.onPeerJoin(({ peerId }) => {
           peerIds.add(peerId);
-          emitStatus({ state: "ready" });
+          emitStatus({ state: "ready", lastError: undefined });
           for (const cb of joinListeners) {
             try {
               cb(peerId);
@@ -796,24 +797,10 @@ function ConnectivityHeaderAndGate({
   }
 
   const isGated = status.state === "gated";
-  const peerCount = status.peerIds.length;
-  const dotColor = isGated
-    ? "#8b95ab"
-    : status.state === "error"
-    ? "#ff6b6b"
-    : peerCount > 0
-    ? "#4ade80"
-    : status.openRelayCount > 0
-    ? "#60a5fa"
-    : "#f59e0b";
-
-  const pillLabel = isGated
-    ? "Offline · Join P2P"
-    : status.state === "reconnecting"
-    ? "Reconnecting…"
-    : peerCount === 1
-    ? "1 Peer"
-    : `${peerCount} Peers`;
+  const pill = resolveTransportPillPresentation(status);
+  const dotColor = pill.dotColor;
+  const pillLabel = pill.label;
+  const pillHasWarning = pill.tone === "warn" || pill.tone === "error";
 
   const inputStyle = {
     width: "100%",
@@ -1044,7 +1031,11 @@ function ConnectivityHeaderAndGate({
         title={
           isGated
             ? "P2P is offline (0 sockets open). Click to review privacy settings and join."
-            : `Room ${status.roomId} · ${status.openRelayCount}/${status.relays.length} relays open · ${status.turnSourceSummary}`
+            : `${status.lastError ? `Warning: ${status.lastError} · ` : ""}Room ${
+                status.roomId
+              } · ${status.openRelayCount}/${status.relays.length} relays open · ${
+                status.turnSourceSummary
+              }`
         }
         style={{
           display: "inline-flex",
@@ -1053,6 +1044,11 @@ function ConnectivityHeaderAndGate({
           borderRadius: "999px",
           padding: "0.26rem 0.65rem",
           fontSize: "0.75rem",
+          ...(pill.tone === "error"
+            ? { borderColor: "rgba(255,107,107,0.5)" }
+            : pill.tone === "warn" && status.lastError
+            ? { borderColor: "rgba(245,158,11,0.5)" }
+            : {}),
         }}
       >
         <span
@@ -1071,8 +1067,10 @@ function ConnectivityHeaderAndGate({
               fontSize: "0.68rem",
               padding: "0.05rem 0.35rem",
               borderRadius: "999px",
-              background: "rgba(91,140,255,0.18)",
-              color: "#9ec0ff",
+              background: pillHasWarning
+                ? "rgba(245,158,11,0.18)"
+                : "rgba(91,140,255,0.18)",
+              color: pillHasWarning ? "#fcd34d" : "#9ec0ff",
             }}
           >
             Relay

@@ -679,3 +679,44 @@ export function buildJoinRoomOptions(params: {
   }
   return cfg;
 }
+
+export type TransportPillTone = "offline" | "waiting" | "ok" | "warn" | "error";
+
+export interface TransportPillPresentation {
+  tone: TransportPillTone;
+  dotColor: string;
+  label: string;
+}
+
+export function resolveTransportPillPresentation(status: {
+  state: string;
+  peerIds: readonly string[];
+  openRelayCount: number;
+  lastError?: string;
+}): TransportPillPresentation {
+  const isGated = status.state === "gated";
+  const peerCount = status.peerIds.length;
+  const hasError = Boolean(status.lastError && status.lastError.trim());
+
+  const label = isGated
+    ? "Offline · Join P2P"
+    : status.state === "reconnecting"
+    ? "Reconnecting…"
+    : peerCount === 1
+    ? "1 Peer"
+    : `${peerCount} Peers`;
+
+  if (isGated) {
+    return { tone: "offline", dotColor: "#8b95ab", label };
+  }
+  if (status.state === "error") {
+    return { tone: "error", dotColor: "#ff6b6b", label };
+  }
+  if (peerCount > 0) {
+    return { tone: "ok", dotColor: "#4ade80", label };
+  }
+  if (hasError || status.openRelayCount === 0) {
+    return { tone: "warn", dotColor: "#f59e0b", label };
+  }
+  return { tone: "waiting", dotColor: "#60a5fa", label };
+}
