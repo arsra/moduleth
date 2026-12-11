@@ -1,0 +1,15 @@
+{
+  "network": "base-sepolia",
+  "chainId": 84532,
+  "owner": "0xd2725070DE783484A7C6D3eeAa28249d830d1a16",
+  "chunkDeployer": "0x914d7Fec6aaC8cd542e72Bca78B30650d45643d7",
+  "wasmMode": "cdn",
+  "registry": "0x310ba3eb0aa2580c6890580db9f3d49d6d76cd46",
+  "boardExtension": "0x91777eed51c16a381e694c69f3808f1e61224e7e",
+  "renderer": "0xe13fdce695124aa166e4f9ce964e8c15c8caf5d2",
+  "appImplementation": "0x6483d89453f135965aaa071c048d0be8d80987dd",
+  "factory": "0xc732886cd1f66a17b0ff5092f04f526093664ed4",
+  "sampleApp": "0x1B71771122715416926ff5cC6d9bf0097B4222CA",
+  "workspaceApp": "0xAD6f61b27eC34e4D15CE92E5C71f820FAE5adCb2",
+  "deployedAt": "2026-12-11T03:59:17.321Z"
+}
