@@ -40,6 +40,7 @@ const OP_SYNC = 0x01;
 const OP_HELLO = 0x02;
 const OP_AUTH = 0x03;
 const OP_ATTEST = 0x04;
+const MAX_SYNC_STALL_RECOVERIES = 3;
 
 const ZERO_ADDRESS = "0x0000000000000000000000000000000000000000";
 
@@ -1075,6 +1076,10 @@ export function createCrdtService(opts: {
     const peerSyncEpoch = new Map<string, number>();
     const peerStagingDocs = new Map<string, Automerge.Doc<T>>();
     const peerStagingRounds = new Map<string, number>();
+    const peerStallTrackers = new Map<
+      string,
+      { needSig: string; repeats: number; recoveries: number }
+    >();
     const pendingUnauthedFrames = new Map<string, Uint8Array[]>();
     const syncedPeers = new Set<string>();
     const inFlightPeers = new Set<string>();
@@ -1299,7 +1304,19 @@ export function createCrdtService(opts: {
           }
           peerSyncStates.set(peerId, nextState);
           if (message) {
-            await syncChannel.send(encodeCrdtSyncFrame(docId, message), peerId);
+            try {
+              await syncChannel.send(encodeCrdtSyncFrame(docId, message), peerId);
+            } catch (sendErr) {
+              // Roll back sync state when delivery fails so Automerge doesn't
+              // permanently treat these changes as delivered in `sentHashes`.
+              if (
+                (peerSyncEpoch.get(peerId) ?? 0) === epochBefore &&
+                peerSyncStates.get(peerId) === nextState
+              ) {
+                peerSyncStates.set(peerId, prevState);
+              }
+              throw sendErr;
+            }
             if ((peerSyncEpoch.get(peerId) ?? 0) !== epochBefore) {
               dirtySyncPeers.add(peerId);
             }
@@ -1441,12 +1458,42 @@ export function createCrdtService(opts: {
     ): Promise<void> {
       if (destroyed) return;
       let hasInboundChanges = false;
+      let inboundNeed: string[] = [];
       try {
         const decoded = Automerge.decodeSyncMessage(payload);
         hasInboundChanges = decoded.changes.length > 0;
+        inboundNeed = decoded.need;
       } catch {
         // Drop malformed Automerge binary sync payload from untrusted peer
         return;
+      }
+
+      // Detect dropped-frame stall: peer repeatedly asks for heads we already have
+      // while our SyncState thinks we already sent them (`sentHashes`). Resetting
+      // the peer SyncState (bounded per peer) re-transmits the missing changes and
+      // breaks infinite empty ping-pong loops.
+      if (hasInboundChanges || inboundNeed.length === 0) {
+        peerStallTrackers.delete(peerId);
+      } else if (Automerge.hasHeads(doc, inboundNeed)) {
+        const needSig = headsSignature(inboundNeed);
+        const tracker = peerStallTrackers.get(peerId);
+        if (tracker && tracker.needSig === needSig) {
+          tracker.repeats++;
+          if (tracker.repeats >= 2) {
+            if (tracker.recoveries >= MAX_SYNC_STALL_RECOVERIES) {
+              return;
+            }
+            tracker.recoveries++;
+            tracker.repeats = 0;
+            resetPeerSyncState(peerId);
+          }
+        } else {
+          peerStallTrackers.set(peerId, {
+            needSig,
+            repeats: 1,
+            recoveries: tracker?.recoveries ?? 0,
+          });
+        }
       }
 
       if (hasInboundChanges) {
@@ -1681,6 +1728,7 @@ export function createCrdtService(opts: {
       handle: handle as unknown as CrdtDocHandle<Record<string, unknown>>,
       async onHelloFrame(peerId: string) {
         if (destroyed) return;
+        peerStallTrackers.delete(peerId);
         resetPeerSyncState(peerId);
         if (
           (writePolicy === "wallet-required" || writePolicy === "owner-only") &&
@@ -1816,8 +1864,10 @@ export function createCrdtService(opts: {
         peerSyncEpoch.delete(peerId);
         peerStagingDocs.delete(peerId);
         peerStagingRounds.delete(peerId);
+        peerStallTrackers.delete(peerId);
         pendingUnauthedFrames.delete(peerId);
         syncedPeers.delete(peerId);
+        inFlightPeers.delete(peerId);
         dirtySyncPeers.delete(peerId);
       },
       async onTransportReady() {
@@ -1873,6 +1923,7 @@ export function createCrdtService(opts: {
         peerSyncEpoch.clear();
         peerStagingDocs.clear();
         peerStagingRounds.clear();
+        peerStallTrackers.clear();
         pendingUnauthedFrames.clear();
         syncedPeers.clear();
         openDocs.delete(docId);

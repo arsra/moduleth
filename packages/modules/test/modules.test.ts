@@ -2716,6 +2716,279 @@ assert.equal(sanitizeMarkdownUrl("data:text/html,<script>alert(1)</script>"), nu
   assert.equal(resolveWhiteboardDocId({ epoch: 3 }), "whiteboard:v3");
 }
 
+// 8f. Automerge sync stall recovery (dropped changes frame, send failure rollback, bounded DoS guard)
+{
+  function makeFaultyTwoPeerTransport(opts: {
+    shouldDrop?: (from: "A" | "B", frameBytes: Uint8Array) => boolean;
+    shouldThrow?: (from: "A" | "B", frameBytes: Uint8Array) => boolean;
+  }) {
+    const peers = { A: new Set<string>(), B: new Set<string>() };
+    const handlers = {
+      A: [] as Array<(data: Uint8Array, peerId: string) => void>,
+      B: [] as Array<(data: Uint8Array, peerId: string) => void>,
+    };
+    const joinCbs = {
+      A: [] as Array<(peerId: string) => void>,
+      B: [] as Array<(peerId: string) => void>,
+    };
+    const leaveCbs = {
+      A: [] as Array<(peerId: string) => void>,
+      B: [] as Array<(peerId: string) => void>,
+    };
+    let totalSent = 0;
+
+    function build(me: "A" | "B", other: "A" | "B"): TransportService {
+      return {
+        roomId: "moduleth:31337:faulty-sync",
+        getSelfPeerId: () => me,
+        getPeers: () => Array.from(peers[me]),
+        getStatus: () => ({
+          state: "ready",
+          roomId: "moduleth:31337:faulty-sync",
+          peerCount: peers[me].size,
+          relays: [],
+          openRelayCount: 1,
+          relaySource: "default",
+          hasTurn: false,
+          relayOnly: false,
+          turnSourceSummary: "Direct",
+        }),
+        onPeerJoin(cb) {
+          joinCbs[me].push(cb);
+          return () => {};
+        },
+        onPeerLeave(cb) {
+          leaveCbs[me].push(cb);
+          return () => {};
+        },
+        onStatusChange() {
+          return () => {};
+        },
+        async enterRoom() {},
+        async leaveRoom() {},
+        async reconnect() {},
+        createChannel<T = Uint8Array>() {
+          return {
+            name: "mth-crdt",
+            async send(data: T) {
+              const copy = new Uint8Array(data as unknown as Uint8Array);
+              totalSent++;
+              if (opts.shouldThrow?.(me, copy)) {
+                throw new Error("Simulated transient WebRTC send failure");
+              }
+              if (opts.shouldDrop?.(me, copy)) {
+                return;
+              }
+              setTimeout(() => {
+                if (peers[me].has(other)) {
+                  for (const h of handlers[other]) h(copy, me);
+                }
+              }, 5);
+            },
+            onReceive(handler: (data: T, peerId: string) => void) {
+              handlers[me].push(
+                handler as unknown as (data: Uint8Array, peerId: string) => void
+              );
+              return () => {};
+            },
+          };
+        },
+      };
+    }
+
+    return {
+      tA: build("A", "B"),
+      tB: build("B", "A"),
+      getTotalSent: () => totalSent,
+      connect() {
+        peers.A.add("B");
+        peers.B.add("A");
+        for (const cb of joinCbs.A) cb("B");
+        for (const cb of joinCbs.B) cb("A");
+      },
+    };
+  }
+
+  function hasSyncChanges(frameBytes: Uint8Array): boolean {
+    const fr = decodeCrdtFrame(frameBytes);
+    if (!fr || fr.type !== "sync") return false;
+    try {
+      return Automerge.decodeSyncMessage(fr.payload).changes.length > 0;
+    } catch {
+      return false;
+    }
+  }
+
+  // Case 1: Peer A's first outgoing changes frame is silently dropped -> stall detector resets SyncState & converges both peers!
+  let droppedOnce = false;
+  const dropPair = makeFaultyTwoPeerTransport({
+    shouldDrop(from, bytes) {
+      if (from === "A" && !droppedOnce && hasSyncChanges(bytes)) {
+        droppedOnce = true;
+        return true;
+      }
+      return false;
+    },
+  });
+  const sDropA = createCrdtService({
+    transport: dropPair.tA,
+    persistence: createMemoryCrdtPersistence(),
+    wasmInput: wasmBytes,
+    syncThrottleMs: 0,
+    persistDebounceMs: 0,
+    enableBroadcastChannel: false,
+  });
+  const sDropB = createCrdtService({
+    transport: dropPair.tB,
+    persistence: createMemoryCrdtPersistence(),
+    wasmInput: wasmBytes,
+    syncThrottleMs: 0,
+    persistDebounceMs: 0,
+    enableBroadcastChannel: false,
+  });
+  const dDropA = await sDropA.openDocument<SharedDocsDoc>("docs", {
+    genesisBytes: DOCS_GENESIS_BYTES,
+    validator: isValidDocsDoc,
+  });
+  const dDropB = await sDropB.openDocument<SharedDocsDoc>("docs", {
+    genesisBytes: DOCS_GENESIS_BYTES,
+    validator: isValidDocsDoc,
+  });
+  dDropA.change((d) =>
+    spliceDocField(d, "content", "fresh five words from incog\n", "guest:incog")
+  );
+  dDropB.change((d) =>
+    spliceDocField(
+      d,
+      "content",
+      "one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen\n",
+      "guest:d9dea9"
+    )
+  );
+  dropPair.connect();
+  await new Promise((r) => setTimeout(r, 250));
+  assert.equal(droppedOnce, true, "Expected to drop A's first changes frame");
+  assert.deepEqual(
+    dDropA.getHeads(),
+    dDropB.getHeads(),
+    "Both peers must converge after a dropped changes frame via bounded stall recovery"
+  );
+  assert.equal(
+    countWords(readDocText(dDropB.getDoc(), "content")),
+    20,
+    "Peer B must receive Peer A's 5 words plus its own 15 words"
+  );
+  assert.equal(
+    readDocText(dDropA.getDoc(), "content"),
+    readDocText(dDropB.getDoc(), "content")
+  );
+  assert(
+    dropPair.getTotalSent() < 30,
+    `Sync must settle cleanly without ping-ponging (sent=${dropPair.getTotalSent()})`
+  );
+  sDropA.destroy();
+  sDropB.destroy();
+
+  // Case 2: Transient `syncChannel.send` throw rolls back `prevState` so `syncNow()` delivers the changes
+  let threwOnce = false;
+  const throwPair = makeFaultyTwoPeerTransport({
+    shouldThrow(from, bytes) {
+      if (from === "A" && !threwOnce && hasSyncChanges(bytes)) {
+        threwOnce = true;
+        return true;
+      }
+      return false;
+    },
+  });
+  const sThrowA = createCrdtService({
+    transport: throwPair.tA,
+    persistence: createMemoryCrdtPersistence(),
+    wasmInput: wasmBytes,
+    syncThrottleMs: 0,
+    persistDebounceMs: 0,
+    enableBroadcastChannel: false,
+  });
+  const sThrowB = createCrdtService({
+    transport: throwPair.tB,
+    persistence: createMemoryCrdtPersistence(),
+    wasmInput: wasmBytes,
+    syncThrottleMs: 0,
+    persistDebounceMs: 0,
+    enableBroadcastChannel: false,
+  });
+  const dThrowA = await sThrowA.openDocument<SharedDocsDoc>("docs", {
+    genesisBytes: DOCS_GENESIS_BYTES,
+    validator: isValidDocsDoc,
+  });
+  const dThrowB = await sThrowB.openDocument<SharedDocsDoc>("docs", {
+    genesisBytes: DOCS_GENESIS_BYTES,
+    validator: isValidDocsDoc,
+  });
+  dThrowA.change((d) =>
+    spliceDocField(d, "content", "recovered after throw", "guest:a")
+  );
+  throwPair.connect();
+  await new Promise((r) => setTimeout(r, 80));
+  await dThrowA.syncNow();
+  await new Promise((r) => setTimeout(r, 120));
+  assert.equal(threwOnce, true);
+  assert.deepEqual(dThrowA.getHeads(), dThrowB.getHeads());
+  assert.equal(
+    readDocText(dThrowB.getDoc(), "content"),
+    "recovered after throw"
+  );
+  sThrowA.destroy();
+  sThrowB.destroy();
+
+  // Case 3: Permanently dropping A's changes frames must stay bounded (no infinite ping-pong DoS)
+  const dosPair = makeFaultyTwoPeerTransport({
+    shouldDrop(from, bytes) {
+      return from === "A" && hasSyncChanges(bytes);
+    },
+  });
+  const sDosA = createCrdtService({
+    transport: dosPair.tA,
+    persistence: createMemoryCrdtPersistence(),
+    wasmInput: wasmBytes,
+    syncThrottleMs: 0,
+    persistDebounceMs: 0,
+    enableBroadcastChannel: false,
+  });
+  const sDosB = createCrdtService({
+    transport: dosPair.tB,
+    persistence: createMemoryCrdtPersistence(),
+    wasmInput: wasmBytes,
+    syncThrottleMs: 0,
+    persistDebounceMs: 0,
+    enableBroadcastChannel: false,
+  });
+  const dDosA = await sDosA.openDocument<SharedDocsDoc>("docs", {
+    genesisBytes: DOCS_GENESIS_BYTES,
+    validator: isValidDocsDoc,
+  });
+  const dDosB = await sDosB.openDocument<SharedDocsDoc>("docs", {
+    genesisBytes: DOCS_GENESIS_BYTES,
+    validator: isValidDocsDoc,
+  });
+  dDosA.change((d) => spliceDocField(d, "content", "always dropped", "guest:a"));
+  dDosB.change((d) => spliceDocField(d, "content", "peer b text", "guest:b"));
+  dosPair.connect();
+  await new Promise((r) => setTimeout(r, 300));
+  const sentBeforeQuiet = dosPair.getTotalSent();
+  await new Promise((r) => setTimeout(r, 100));
+  assert.equal(
+    dosPair.getTotalSent(),
+    sentBeforeQuiet,
+    "Stall recovery must terminate cleanly after MAX_SYNC_STALL_RECOVERIES without infinite ping-pong"
+  );
+  assert(
+    sentBeforeQuiet < 40,
+    `Bounded stall recovery must stay low-volume (sent=${sentBeforeQuiet})`
+  );
+  sDosA.destroy();
+  sDosB.destroy();
+}
+
 console.log(
   "modules unit tests (trystero + chat + admin + automerge v3/storage/auth/whiteboard/docs + rpc failover + board ABI) passed"
 );

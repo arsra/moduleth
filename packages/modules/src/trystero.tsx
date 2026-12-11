@@ -248,8 +248,16 @@ function createTransportService(
       rec.actionUnsub = null;
       rec.action = null;
     }
+    const prevPeers = Array.from(peerIds);
     peerIds.clear();
     selfPeerId = "";
+    for (const prevPeerId of prevPeers) {
+      for (const cb of leaveListeners) {
+        try {
+          cb(prevPeerId);
+        } catch {}
+      }
+    }
     const prev = currentRoom;
     currentRoom = null;
     if (prev) {
@@ -383,12 +391,12 @@ function createTransportService(
       roomUnsubs.push(
         room.onPeerJoin(({ peerId }) => {
           peerIds.add(peerId);
-          emitStatus({ state: "ready", lastError: undefined });
           for (const cb of joinListeners) {
             try {
               cb(peerId);
             } catch {}
           }
+          emitStatus({ state: "ready", lastError: undefined });
         }),
         room.onPeerLeave(({ peerId }) => {
           peerIds.delete(peerId);

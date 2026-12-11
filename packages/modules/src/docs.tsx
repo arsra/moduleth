@@ -329,8 +329,10 @@ function DocsView({
   contentRef.current = content;
 
   useEffect(() => {
-    docRef.current = handle.getDoc();
-    const unsubDoc = handle.subscribe((doc, meta) => {
+    const syncFromDoc = (
+      doc: SharedDocsDoc,
+      source: "local" | "remote" | "storage" | "tab" | "mount"
+    ) => {
       const prevDoc = docRef.current;
       docRef.current = doc;
       const nextTitle = readDocText(doc, "title");
@@ -339,7 +341,7 @@ function DocsView({
       contentRef.current = nextContent;
 
       const ta = textareaRef.current;
-      if (meta.source === "remote" && ta && document.activeElement === ta) {
+      if (source === "remote" && ta && document.activeElement === ta) {
         const remapped = remapSelectionWithCrdtCursors(
           prevDoc,
           doc,
@@ -355,7 +357,13 @@ function DocsView({
       setTitle(nextTitle);
       setContent(nextContent);
       setLastEditor(readLastEditor(doc));
+    };
+
+    const unsubDoc = handle.subscribe((doc, meta) => {
+      syncFromDoc(doc, meta.source);
     });
+    // Catch any fast P2P/storage update that landed between initial render and effect subscription
+    syncFromDoc(handle.getDoc(), "mount");
     const unsubTransport = transport?.onStatusChange(setTransportStatus);
     const unsubIdentity = ctx.identity.onChange(() =>
       bumpIdentity((n) => n + 1)
