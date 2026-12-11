@@ -14,7 +14,7 @@ import {
 import {
   SAFE_SINGLETON_FACTORY,
   erc8244Abi,
-  modulethFactoryAbi,
+  modulethAppAbi,
 } from "@moduleth/sstore2-utils";
 
 /**
@@ -183,6 +183,7 @@ export function createGatewayServer(opts: GatewayOptions = {}) {
     factory: Address;
     boardExtension?: Address;
     sampleApp?: Address;
+    workspaceApp?: Address;
   } | null {
     const deployFile = resolveDeployManifestPath(
       opts.deployManifestPath || process.env.DEPLOY_MANIFEST
@@ -356,53 +357,106 @@ export function createGatewayServer(opts: GatewayOptions = {}) {
 
   async function renderHome(req: IncomingMessage, res: ServerResponse) {
     const deployInfo = readDeployManifest();
+    const activeChainId = deployInfo?.chainId ?? resolveDefaultChainId();
 
-    let appsHtml = `<p style="color:#8b95ab">No local deployment found yet. Run <code>pnpm dev:spine</code> or <code>pnpm seed:local</code>.</p>`;
-
-    if (deployInfo) {
-      try {
-        const client = getClient(deployInfo.chainId);
-        const apps = await client.readContract({
-          address: deployInfo.factory,
-          abi: modulethFactoryAbi,
-          functionName: "getApps",
-          args: [0n, 25n],
-        });
-        appsHtml =
-          apps.length === 0
-            ? `<p style="color:#8b95ab">Factory deployed, 0 apps spawned yet.</p>`
-            : `<ul style="list-style:none;padding:0;margin:0;display:grid;gap:.75rem">${apps
-                .map((a) => {
-                  const isolatedUrl = buildIsolatedOriginUrl(
-                    req,
-                    deployInfo.chainId,
-                    a.app
-                  );
-                  const badge = a.frozenAtCreation
-                    ? `<span style="font-size:.7rem;padding:.15rem .45rem;border-radius:999px;border:1px solid rgba(46,204,113,.35);color:#5be39b;background:rgba(46,204,113,.08);margin-left:.45rem">Born Frozen</span>`
-                    : "";
-                  return `<li style="padding:.9rem 1rem;border:1px solid #232a3b;border-radius:.6rem;background:#131722;display:flex;justify-content:space-between;align-items:center;gap:1rem;flex-wrap:wrap">
-                    <div>
-                      <div style="font-weight:650">${escapeHtml(a.initialTitle)}${badge}</div>
-                      <code style="font-size:.78rem;color:#8b95ab">web3://${a.app}:${deployInfo.chainId}/</code>
-                    </div>
-                    <div style="display:flex;align-items:center;gap:.5rem;flex-wrap:wrap">
-                      <a href="${isolatedUrl}" style="padding:.42rem .85rem;border-radius:.45rem;background:#5b8cff;color:#fff;text-decoration:none;font-size:.84rem;font-weight:600">Open Isolated Origin &rarr;</a>
-                      <a href="/app/${deployInfo.chainId}/${a.app}/" style="padding:.4rem .65rem;border-radius:.45rem;border:1px solid #232a3b;color:#e8ecf4;text-decoration:none;font-size:.78rem">Path Route</a>
-                      <a href="/standalone/${deployInfo.chainId}/${a.app}.html?download=1" style="padding:.4rem .65rem;border-radius:.45rem;border:1px solid #232a3b;color:#8fb2ff;text-decoration:none;font-size:.78rem" title="Export single-call ERC-8244 standalone HTML">ERC-8244 .html</a>
-                    </div>
-                  </li>`;
-                })
-                .join("")}</ul>`;
-      } catch (err) {
-        appsHtml = `<p style="color:#ff9b9b">Could not reach RPC for chain ${deployInfo.chainId}: ${escapeHtml(
-          (err as Error).message
-        )}</p>`;
-      }
+    const curatedEntries: Array<{ address: Address; fallbackTitle: string }> = [];
+    if (deployInfo?.sampleApp) {
+      curatedEntries.push({
+        address: deployInfo.sampleApp,
+        fallbackTitle: "Standard Space",
+      });
+    }
+    if (
+      deployInfo?.workspaceApp &&
+      deployInfo.workspaceApp.toLowerCase() !== deployInfo.sampleApp?.toLowerCase()
+    ) {
+      curatedEntries.push({
+        address: deployInfo.workspaceApp,
+        fallbackTitle: "Collaborative Workspace",
+      });
     }
 
+    let demosSectionHtml = "";
+    if (!deployInfo) {
+      demosSectionHtml = `<h2 style="font-size:1.05rem;margin:1.5rem 0 .75rem">Official Demos</h2>
+      <p style="color:#8b95ab">No deployment manifest configured yet. Run <code>pnpm dev:spine</code> locally or set <code>DEPLOY_MANIFEST</code>.</p>`;
+    } else if (curatedEntries.length > 0) {
+      let client: ReturnType<typeof createPublicClient> | null = null;
+      try {
+        client = getClient(deployInfo.chainId);
+      } catch {
+        client = null;
+      }
+
+      const items = await Promise.all(
+        curatedEntries.map(async (entry) => {
+          let title = entry.fallbackTitle;
+          let isFrozen = false;
+          if (client) {
+            try {
+              const [liveTitle, liveFrozen] = await Promise.all([
+                client.readContract({
+                  address: entry.address,
+                  abi: modulethAppAbi,
+                  functionName: "appTitle",
+                }),
+                client.readContract({
+                  address: entry.address,
+                  abi: modulethAppAbi,
+                  functionName: "frozen",
+                }),
+              ]);
+              if (liveTitle) title = liveTitle;
+              isFrozen = Boolean(liveFrozen);
+            } catch {
+              // Keep manifest fallback title if RPC is temporarily unreachable
+            }
+          }
+          const isolatedUrl = buildIsolatedOriginUrl(
+            req,
+            deployInfo.chainId,
+            entry.address
+          );
+          const badge = isFrozen
+            ? `<span style="font-size:.7rem;padding:.15rem .45rem;border-radius:999px;border:1px solid rgba(46,204,113,.35);color:#5be39b;background:rgba(46,204,113,.08);margin-left:.45rem">Frozen</span>`
+            : "";
+          return `<li style="padding:.9rem 1rem;border:1px solid #232a3b;border-radius:.6rem;background:#131722;display:flex;justify-content:space-between;align-items:center;gap:1rem;flex-wrap:wrap">
+            <div>
+              <div style="font-weight:650">${escapeHtml(title)}${badge}</div>
+              <code style="font-size:.78rem;color:#8b95ab">web3://${entry.address}:${deployInfo.chainId}/</code>
+            </div>
+            <div style="display:flex;align-items:center;gap:.5rem;flex-wrap:wrap">
+              <a href="${isolatedUrl}" style="padding:.42rem .85rem;border-radius:.45rem;background:#5b8cff;color:#fff;text-decoration:none;font-size:.84rem;font-weight:600">Open Isolated Origin &rarr;</a>
+              <a href="/app/${deployInfo.chainId}/${entry.address}/" style="padding:.4rem .65rem;border-radius:.45rem;border:1px solid #232a3b;color:#e8ecf4;text-decoration:none;font-size:.78rem">Path Route</a>
+              <a href="/standalone/${deployInfo.chainId}/${entry.address}.html?download=1" style="padding:.4rem .65rem;border-radius:.45rem;border:1px solid #232a3b;color:#8fb2ff;text-decoration:none;font-size:.78rem" title="Export single-call ERC-8244 standalone HTML">ERC-8244 .html</a>
+            </div>
+          </li>`;
+        })
+      );
+
+      demosSectionHtml = `<h2 style="font-size:1.05rem;margin:1.5rem 0 .75rem">Official Demos</h2>
+      <ul style="list-style:none;padding:0;margin:0;display:grid;gap:.75rem">${items.join("")}</ul>`;
+    }
+
+    const chainOptions: Array<{ id: number; label: string }> = [
+      { id: 84532, label: "Base Sepolia (84532)" },
+      { id: 8453, label: "Base (8453)" },
+      { id: 11155111, label: "Sepolia (11155111)" },
+      { id: 1, label: "Ethereum Mainnet (1)" },
+      { id: 31337, label: "Local Anvil (31337)" },
+    ];
+    if (!chainOptions.some((c) => c.id === activeChainId)) {
+      chainOptions.unshift({ id: activeChainId, label: `Chain #${activeChainId}` });
+    }
+    const chainOptionsHtml = chainOptions
+      .map(
+        (c) =>
+          `<option value="${c.id}"${c.id === activeChainId ? " selected" : ""}>${escapeHtml(c.label)}</option>`
+      )
+      .join("");
+
     const html = `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/><title>Moduleth Companion Host</title>
-    <style>body{margin:0;background:#0b0d12;color:#e8ecf4;font-family:ui-sans-serif,system-ui,-apple-system,sans-serif;padding:2.5rem 1.25rem}main{max-width:820px;margin:0 auto}code{color:#8fb2ff}</style></head>
+    <style>body{margin:0;background:#0b0d12;color:#e8ecf4;font-family:ui-sans-serif,system-ui,-apple-system,sans-serif;padding:2.5rem 1.25rem}main{max-width:820px;margin:0 auto}code{color:#8fb2ff}input,select{background:#0b0d12;color:#e8ecf4;border:1px solid #232a3b;border-radius:.45rem;padding:.48rem .65rem;font:inherit;font-size:.84rem}button{cursor:pointer;font:inherit}</style></head>
     <body><main>
       <h1 style="margin:0 0 .35rem;font-size:1.55rem">Moduleth Companion Gateway</h1>
       <p style="margin:0 0 1.75rem;color:#8b95ab;font-size:.92rem">Subdomain-isolated ERC-5219 + ERC-7618 (gzip) + ERC-8244 (<code>html()</code>) companion host resolving 100% on-chain SSTORE2 modular apps.</p>
@@ -421,8 +475,22 @@ export function createGatewayServer(opts: GatewayOptions = {}) {
             </div>`
           : ""
       }
-      <h2 style="font-size:1.05rem;margin:0 0 .75rem">Spawned On-Chain Apps</h2>
-      ${appsHtml}
+      <section style="padding:1rem;border:1px solid #232a3b;border-radius:.6rem;background:#131722">
+        <h2 style="font-size:1.05rem;margin:0 0 .35rem">Open an On-Chain App</h2>
+        <p style="margin:0 0 .85rem;color:#8b95ab;font-size:.82rem">Enter any Moduleth (or ERC-5219 / ERC-8244) contract address directly. Third-party apps are not indexed or listed publicly.</p>
+        <form method="GET" action="/open" style="display:grid;gap:.65rem">
+          <div style="display:flex;gap:.5rem;flex-wrap:wrap">
+            <input name="address" type="text" required pattern="^0x[a-fA-F0-9]{40}$" placeholder="0x... app contract address" aria-label="App contract address" style="flex:1;min-width:260px;font-family:ui-monospace,SFMono-Regular,monospace"/>
+            <select name="chainId" aria-label="Chain ID">${chainOptionsHtml}</select>
+          </div>
+          <div style="display:flex;gap:.5rem;flex-wrap:wrap">
+            <button type="submit" name="mode" value="isolated" style="padding:.44rem .9rem;border-radius:.45rem;border:0;background:#5b8cff;color:#fff;font-size:.84rem;font-weight:600">Open Isolated Origin &rarr;</button>
+            <button type="submit" name="mode" value="path" style="padding:.42rem .75rem;border-radius:.45rem;border:1px solid #232a3b;background:transparent;color:#e8ecf4;font-size:.8rem">Path Route</button>
+            <button type="submit" name="mode" value="standalone" style="padding:.42rem .75rem;border-radius:.45rem;border:1px solid #232a3b;background:transparent;color:#8fb2ff;font-size:.8rem">Export ERC-8244 .html</button>
+          </div>
+        </form>
+      </section>
+      ${demosSectionHtml}
     </main></body></html>`;
 
     res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
@@ -459,6 +527,34 @@ export function createGatewayServer(opts: GatewayOptions = {}) {
 
       if (url.pathname === "/") {
         await renderHome(req, res);
+        return;
+      }
+
+      if (url.pathname === "/open") {
+        const rawAddr = (url.searchParams.get("address") || "").trim();
+        const rawChain = (url.searchParams.get("chainId") || "").trim();
+        const mode = (url.searchParams.get("mode") || "isolated").trim();
+        const chainId = rawChain ? Number(rawChain) : resolveDefaultChainId();
+        if (
+          !Number.isInteger(chainId) ||
+          chainId <= 0 ||
+          !/^0x[a-fA-F0-9]{40}$/.test(rawAddr) ||
+          !isAddress(rawAddr, { strict: false })
+        ) {
+          res.writeHead(400, { "Content-Type": "text/plain; charset=utf-8" });
+          res.end("Invalid chainId or contract address");
+          return;
+        }
+        let location: string;
+        if (mode === "path") {
+          location = `/app/${chainId}/${rawAddr}/`;
+        } else if (mode === "standalone") {
+          location = `/standalone/${chainId}/${rawAddr}.html?download=1`;
+        } else {
+          location = buildIsolatedOriginUrl(req, chainId, rawAddr);
+        }
+        res.writeHead(302, { Location: location });
+        res.end();
         return;
       }
 

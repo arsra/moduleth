@@ -37,20 +37,11 @@ contract ModulethFactory is Ownable, IERC5219, IERC8244 {
         ModuleConfigInput[] defaultConfigs;
     }
 
-    struct AppInfo {
-        address app;
-        address creator;
-        uint256 templateId;
-        string initialTitle;
-        uint64 createdAt;
-        bool frozenAtCreation;
-    }
-
     address public immutable registry;
     address public immutable appImplementation;
 
     address[] internal _templatePointers;
-    AppInfo[] internal _allApps;
+    uint256 public totalApps;
     mapping(address owner => address[]) internal _appsByCreator;
 
     // Optional on-chain SSTORE2 Launchpad assets for web3://<factory>/
@@ -211,33 +202,12 @@ contract ModulethFactory is Ownable, IERC5219, IERC8244 {
         app = LibClone.cloneDeterministic(appImplementation, effectiveSalt);
         ModulethApp(app).initialize(msg.sender, title, modules, configs, freezeOnCreate);
 
-        _allApps.push(
-            AppInfo({
-                app: app,
-                creator: msg.sender,
-                templateId: templateId,
-                initialTitle: title,
-                createdAt: uint64(block.timestamp),
-                frozenAtCreation: freezeOnCreate
-            })
-        );
+        unchecked {
+            totalApps++;
+        }
         _appsByCreator[msg.sender].push(app);
 
         emit AppCreated(app, msg.sender, templateId, title, freezeOnCreate);
-    }
-
-    function totalApps() external view returns (uint256) {
-        return _allApps.length;
-    }
-
-    function getApps(uint256 offset, uint256 limit) external view returns (AppInfo[] memory out) {
-        uint256 total = _allApps.length;
-        if (offset >= total || limit == 0) return new AppInfo[](0);
-        uint256 end = limit > total - offset ? total : offset + limit;
-        out = new AppInfo[](end - offset);
-        for (uint256 i = offset; i < end; i++) {
-            out[i - offset] = _allApps[i];
-        }
     }
 
     function getAppsByCreator(address creator) external view returns (address[] memory) {
@@ -351,17 +321,8 @@ contract ModulethFactory is Ownable, IERC5219, IERC8244 {
         buf.p("</code></p><p>Templates registered: <strong>");
         buf.p(bytes(LibString.toString(_templatePointers.length)));
         buf.p("</strong> | Spawned apps: <strong>");
-        buf.p(bytes(LibString.toString(_allApps.length)));
-        buf.p("</strong></p><ul>");
-        uint256 start = _allApps.length > 50 ? _allApps.length - 50 : 0;
-        for (uint256 i = start; i < _allApps.length; i++) {
-            buf.p("<li>");
-            buf.p(bytes(LibString.escapeHTML(_allApps[i].initialTitle)));
-            buf.p(" &mdash; <code>");
-            buf.p(bytes(LibString.toHexStringChecksummed(_allApps[i].app)));
-            buf.p("</code></li>");
-        }
-        buf.p("</ul></body></html>");
+        buf.p(bytes(LibString.toString(totalApps)));
+        buf.p("</strong></p><p>Apps are opened directly by contract address (<code>web3://&lt;app&gt;/</code>) or queried per creator via <code>getAppsByCreator(address)</code>.</p></body></html>");
         return string(buf.data);
     }
 

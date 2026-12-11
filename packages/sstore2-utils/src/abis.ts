@@ -361,26 +361,10 @@ export const modulethFactoryAbi = [
   },
   {
     type: "function",
-    name: "getApps",
+    name: "getAppsByCreator",
     stateMutability: "view",
-    inputs: [
-      { name: "offset", type: "uint256" },
-      { name: "limit", type: "uint256" },
-    ],
-    outputs: [
-      {
-        name: "out",
-        type: "tuple[]",
-        components: [
-          { name: "app", type: "address" },
-          { name: "creator", type: "address" },
-          { name: "templateId", type: "uint256" },
-          { name: "initialTitle", type: "string" },
-          { name: "createdAt", type: "uint64" },
-          { name: "frozenAtCreation", type: "bool" },
-        ],
-      },
-    ],
+    inputs: [{ name: "creator", type: "address" }],
+    outputs: [{ name: "", type: "address[]" }],
   },
   {
     type: "function",

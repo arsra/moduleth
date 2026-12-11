@@ -949,6 +949,40 @@ try {
       "Expected CAP_RPC connect-src in standalone ERC-8244 HTML"
     );
 
+    // 11b. Gateway landing page shows curated manifest demos + direct /open route and omits third-party apps
+    const homeHtml = await (await fetch(`${baseUrl}/`)).text();
+    assert(
+      homeHtml.includes(deployed.sampleApp),
+      "Expected curated sampleApp on gateway /"
+    );
+    assert(
+      homeHtml.includes(deployed.workspaceApp),
+      "Expected curated workspaceApp on gateway /"
+    );
+    assert(
+      !homeHtml.includes(rpcOnlyApp) && !homeHtml.includes("RPC Bulletin Archive"),
+      "Gateway / must not list uncurated/third-party spawned apps"
+    );
+    const openIsolated = await fetch(
+      `${baseUrl}/open?address=${rpcOnlyApp}&chainId=31337&mode=isolated`,
+      { redirect: "manual" }
+    );
+    assert.equal(openIsolated.status, 302);
+    assert.equal(
+      openIsolated.headers.get("location"),
+      `http://${rpcOnlyApp.toLowerCase()}.31337.localhost:${addrInfo.port}/`
+    );
+    const openPath = await fetch(
+      `${baseUrl}/open?address=${rpcOnlyApp}&chainId=31337&mode=path`,
+      { redirect: "manual" }
+    );
+    assert.equal(openPath.status, 302);
+    assert.equal(openPath.headers.get("location"), `/app/31337/${rpcOnlyApp}/`);
+    const openInvalid = await fetch(`${baseUrl}/open?address=not-an-address`, {
+      redirect: "manual",
+    });
+    assert.equal(openInvalid.status, 400);
+
     // 12. Zero-wallet guest BoardExtension reads via official/rpc failover + OwnerOnly -> Anyone posting flow
     const guestRpc = createRpcService({
       chainId: 31337,

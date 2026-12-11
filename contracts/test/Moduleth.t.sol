@@ -548,7 +548,10 @@ contract ModulethTest is Test {
         ModulethApp frozenApp = ModulethApp(bornFrozenAddr);
         assertTrue(frozenApp.frozen());
         assertEq(frozenApp.owner(), alice);
-        assertTrue(factory.getApps(0, 10)[0].frozenAtCreation);
+        assertEq(factory.totalApps(), 1);
+        address[] memory aliceApps = factory.getAppsByCreator(alice);
+        assertEq(aliceApps.length, 1);
+        assertEq(aliceApps[0], bornFrozenAddr);
 
         vm.prank(alice);
         vm.expectRevert(ModulethApp.AppIsFrozen.selector);
@@ -886,8 +889,8 @@ contract ModulethTest is Test {
         assertEq(app.appTitle(), _repeat("b", 128));
     }
 
-    function testLaunchpadHtmlGasBoundedWithMaxLengthHostileTitles() public {
-        // '"' is the costliest character to escape (6 output bytes); fill the launchpad's 50-app window with it
+    function testLaunchpadHtmlOmitsThirdPartyAppsAndAppHtmlEscapesMaxTitles() public {
+        // '"' is the costliest character to escape (6 output bytes)
         string memory hostile = _repeat("\"", 128);
         ModuleRef[] memory mods = new ModuleRef[](1);
         mods[0] = ModuleRef(coreId, 1);
@@ -896,27 +899,41 @@ contract ModulethTest is Test {
         for (uint256 i = 0; i < 50; i++) {
             last = factory.createCustomApp(hostile, mods, new ModuleConfigInput[](0), bytes32(i), false);
         }
+        address xssApp = factory.createCustomApp(
+            "</li><script>alert(1)</script>",
+            mods,
+            new ModuleConfigInput[](0),
+            bytes32(uint256(50)),
+            false
+        );
         vm.stopPrank();
 
+        assertEq(factory.totalApps(), 51);
+        assertEq(factory.getAppsByCreator(bob).length, 51);
+
+        // Fallback factory.html() stays O(1) gas and never lists third-party app titles or addresses
         uint256 g = gasleft();
         string memory page = factory.html();
         uint256 launchpadGas = g - gasleft();
-        g = gasleft();
-        ModulethApp(last).html();
-        uint256 appGas = g - gasleft();
-        emit log_named_uint("factory.html() gas, 50 apps x 128 '\"'", launchpadGas);
-        emit log_named_uint("app.html() gas, 128 '\"' title", appGas);
-        assertLt(launchpadGas, 5_000_000, "launchpad html() must stay far below eth_call gas caps");
-        assertLt(appGas, 2_000_000);
-        assertEq(_countOccurrences(page, _repeat("&quot;", 128)), 50);
-        assertFalse(LibString.contains(page, "\"\""), "raw title quotes leaked into launchpad html()");
-
-        // Markup in titles is escaped in the launchpad list
-        vm.prank(bob);
-        factory.createCustomApp("</li><script>alert(1)</script>", mods, new ModuleConfigInput[](0), bytes32(uint256(50)), false);
-        page = factory.html();
+        assertLt(launchpadGas, 250_000, "fallback factory.html() must stay O(1) gas");
+        assertTrue(LibString.contains(page, "Spawned apps: <strong>51</strong>"));
+        assertFalse(LibString.contains(page, "&quot;"), "third-party titles must not appear in factory.html()");
         assertFalse(LibString.contains(page, "<script>alert(1)"));
-        assertTrue(LibString.contains(page, "&lt;/li&gt;&lt;script&gt;alert(1)&lt;/script&gt;"));
+        assertFalse(LibString.contains(page, LibString.toHexStringChecksummed(last)));
+        assertFalse(LibString.contains(page, LibString.toHexStringChecksummed(xssApp)));
+
+        // Individual app html() remains bounded and escapes markup in its own <title>
+        g = gasleft();
+        string memory maxTitlePage = ModulethApp(last).html();
+        uint256 appGas = g - gasleft();
+        emit log_named_uint("factory.html() gas (51 apps)", launchpadGas);
+        emit log_named_uint("app.html() gas, 128 '\"' title", appGas);
+        assertLt(appGas, 2_000_000);
+        assertTrue(LibString.contains(maxTitlePage, _repeat("&quot;", 128)));
+
+        string memory xssPage = ModulethApp(xssApp).html();
+        assertFalse(LibString.contains(xssPage, "<script>alert(1)"));
+        assertTrue(LibString.contains(xssPage, "&lt;/li&gt;&lt;script&gt;alert(1)&lt;/script&gt;"));
     }
 
     function testPaginationClampsHugeLimits() public {
@@ -939,8 +956,8 @@ contract ModulethTest is Test {
         boardExt.createPost(appAddr, "three", false);
         vm.stopPrank();
 
-        assertEq(factory.getApps(0, max).length, 2);
-        assertEq(factory.getApps(1, max).length, 1);
+        assertEq(factory.totalApps(), 2);
+        assertEq(factory.getAppsByCreator(alice).length, 2);
         assertEq(boardExt.getPosts(appAddr, 0, max).length, 3);
         BoardExtension.Post[] memory tail = boardExt.getPosts(appAddr, 1, max);
         assertEq(tail.length, 2);
