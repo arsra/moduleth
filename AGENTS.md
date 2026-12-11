@@ -19,7 +19,7 @@ Read [ARCHITECTURE.md](./ARCHITECTURE.md) first for the protocol specification, 
   pnpm -r --filter './packages/*' test # Package unit tests + tsc --noEmit
   pnpm verify:spine                   # Full E2E Anvil + SSTORE2 + Subdomain/Path Gateway + CSP + ERC-8244 check
   ```
-- **Review & Merge:** While the repo is local-only (no remote configured), leave feature branches ready for review or merge into `main` via `git merge --no-ff <branch>` once approved; once a GitHub remote is configured, open PRs via `gh pr create` targeting `main`.
+- **Review & Merge:** Open PRs via `gh pr create` targeting `main` once all verification checks pass.
 
 ---
 
@@ -36,7 +36,8 @@ Read [ARCHITECTURE.md](./ARCHITECTURE.md) first for the protocol specification, 
 - `packages/core/` — Tiny (~5 KB gzipped) Host Kernel: UI slots (`tab`, `header`, `drawer`), capability service container, EIP-6963 wallet discovery, local WebCrypto guest session key, and zero-RPC EIP-712 wallet delegation.
 - `packages/modules/` — Official Preact/TS feature modules compiled to standalone ESM + `.gz` bundles for SSTORE2 chunks.
 - `packages/web-host/` — Companion HTTP gateway supporting per-app subdomain Same-Origin isolation (`<0xAddr>.<chainId>.<domain>`), path fallback (`/app/:chainId/:addr/`), `DEPLOY_MANIFEST` configuration, immutable caching, and standalone ERC-8244 `.html` export.
-- `scripts/` — `deploy.ts` (resumable multi-chain deployment + verification for Sepolia, Base Sepolia, Base, Mainnet, and Anvil), `seed-local.ts`, `dev-spine.ts`, and `verify-spine.ts`.
+- `scripts/` — `deploy.ts` (resumable multi-chain deployment + verification for Sepolia, Base Sepolia, Base, Mainnet, and Anvil), `publish-module.ts` (incremental `vN -> vN+1` official module publisher), `seed-local.ts`, `dev-spine.ts`, and `verify-spine.ts`.
+- `deployments/` & `docs/` — Public network deployment manifests (`deployments/base-sepolia.json`) and design plans (`docs/milestone-4-launchpad-plan.md`).
 
 ---
 
@@ -48,3 +49,5 @@ Read [ARCHITECTURE.md](./ARCHITECTURE.md) first for the protocol specification, 
 4. **Standalone `rawAsset(string)` Selector Guard:** `ModulethRenderer.STANDALONE_LOADER_JS` calls `ModulethApp.rawAsset(string)` using selector `0xf494a84a`. Never alter `rawAsset(string)`'s signature without updating `STANDALONE_LOADER_JS` and the selector assertion in `contracts/test/Moduleth.t.sol`.
 5. **Capability-Derived CSP:** `ModulethRenderer` locks gateway `script-src` to exact on-chain `sha256-...` hashes (no `'unsafe-inline'`) and restricts `connect-src` to `'self'` unless an active module provides/requires `transport` (`wss:`/`https:`), `rpc`, or `network`. Any new module that makes external network calls or loads WASM (`wasm` / `crdt` or `application/wasm` asset) **must** declare the corresponding capability in `ModuleRegistry` or browser CSP will block it.
 6. **Keep `abis.ts` Synchronized:** Whenever external Solidity signatures change on `ModuleRegistry`, `ModulethApp`, or `ModulethFactory`, update `packages/sstore2-utils/src/abis.ts` in the same commit.
+7. **`ModulethFactory.html()` Requires Plain `index.html`:** `ModulethFactory.html()` only serves `_launchpadIndexPointers` when `launchpadIndexGzipped == false` (otherwise it falls back to `_renderFallbackLaunchpadHtml()`). Keep the Launchpad index shell uncompressed and place heavy JS bundles in gzipped `_launchpadAssets`.
+8. **Re-Sync CRDT / Store State After Subscribing in Preact Tabs:** Tab modules (`docs`, `whiteboard`, `chat`) open their CRDT/store handles in `setup()`, which begins P2P sync immediately. Always re-read `handle.getDoc()` / `store.getMessages()` inside `useEffect` right after calling `subscribe(...)` so fast WebRTC merges landing between initial render and `useEffect` cannot leave the UI stale.
