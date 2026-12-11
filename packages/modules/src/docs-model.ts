@@ -660,8 +660,8 @@ export function parseMarkdownBlocks(markdown: string): MarkdownBlock[] {
       continue;
     }
 
-    // Heading (# .. ######)
-    const heading = line.match(/^(#{1,6})\s+(.+)$/);
+    // Heading (# .. ######), including empty headings mid-typing (e.g. "# ")
+    const heading = line.match(/^(#{1,6})\s+(.*)$/);
     if (heading) {
       blocks.push({
         type: "heading",
@@ -720,9 +720,12 @@ export function parseMarkdownBlocks(markdown: string): MarkdownBlock[] {
       continue;
     }
 
-    // Paragraph (consume contiguous plain lines)
+    // Paragraph (always consume at least the current line so the parser can never stall)
     const paraLines: string[] = [];
-    while (
+    do {
+      paraLines.push(lines[i]);
+      i++;
+    } while (
       i < lines.length &&
       lines[i].trim() &&
       !/^```/.test(lines[i].trim()) &&
@@ -731,10 +734,7 @@ export function parseMarkdownBlocks(markdown: string): MarkdownBlock[] {
       !/^\s*>\s?/.test(lines[i]) &&
       !/^\s*[-*]\s+/.test(lines[i]) &&
       !/^\s*\d+\.\s+/.test(lines[i])
-    ) {
-      paraLines.push(lines[i]);
-      i++;
-    }
+    );
     blocks.push({ type: "paragraph", text: paraLines.join("\n") });
   }
 

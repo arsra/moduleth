@@ -1680,6 +1680,33 @@ assert.equal(sanitizeMarkdownUrl("data:text/html,<script>alert(1)</script>"), nu
     level: 6,
     text: "Deep Heading",
   });
+
+  // Regression: partial/empty Markdown block prefixes typed interactively (e.g. "# ") must never stall or loop
+  assert.deepEqual(parseMarkdownBlocks("# "), [
+    { type: "heading", level: 1, text: "" },
+  ]);
+  assert.deepEqual(parseMarkdownBlocks("###   \nhello\n## "), [
+    { type: "heading", level: 3, text: "" },
+    { type: "paragraph", text: "hello" },
+    { type: "heading", level: 2, text: "" },
+  ]);
+  for (const partial of [
+    "#",
+    "# ",
+    "###### ",
+    "- ",
+    "* ",
+    "- [ ] ",
+    "1. ",
+    ">",
+    "> ",
+    "```",
+    "---",
+  ]) {
+    const parsed = parseMarkdownBlocks(partial);
+    assert(Array.isArray(parsed) && parsed.length >= 1);
+  }
+
   assert.equal(countWords("one two\nthree"), 3);
 }
 

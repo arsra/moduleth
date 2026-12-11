@@ -125,7 +125,9 @@ function MarkdownPreview({
                 block.level <= 2 ? "1px solid var(--border)" : undefined,
               paddingBottom: block.level <= 2 ? "0.25rem" : undefined,
             };
-            const kids = renderInlineTokens(parseInlineTokens(block.text));
+            const kids = block.text
+              ? renderInlineTokens(parseInlineTokens(block.text))
+              : "\u00a0";
             if (block.level === 1) return <h1 key={idx} style={style}>{kids}</h1>;
             if (block.level === 2) return <h2 key={idx} style={style}>{kids}</h2>;
             if (block.level === 3) return <h3 key={idx} style={style}>{kids}</h3>;
